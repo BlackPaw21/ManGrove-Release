@@ -12,7 +12,7 @@ A small mod manager for GTA VI story mode on PC, for people who already have the
 
 ## What it does
 
-- **Browse about 1,000 mods from five lists in one place:** aVIary, PortWatch, GitHub, GTA6-Mods.io and GTA6-Mods.fr. A mod that is on several sites shows up once.
+- **Browse more than 1,000 mods from five lists in one place:** aVIary, PortWatch, GitHub, GTA6-Mods.io and GTA6-Mods.fr. A mod that is on several sites shows up once.
 - **Finds your game setup by itself.** Mangrove needs to know the program that starts your game, and calls it the "runner". You can also pick it yourself. Mods known not to work on it are hidden, "Works on" shows only those that reviewers or players confirmed, and files go into the folders it reads.
 - **Handles several setups.** Each one keeps its own mods and undo history. Change between them in Settings.
 - **Takes your mods along to a new setup.** When it finds one, it checks every mod against it, shows the list with a reason for each, and asks. It copies only what you tick, with the settings you changed. Later you find this in Settings under "Copy mods".
@@ -32,6 +32,10 @@ A small mod manager for GTA VI story mode on PC, for people who already have the
 
 ![Browse](docs/page/browse.png)
 
+| My mods as a list | Daylight colours |
+|---|---|
+| ![My mods as a list](docs/page/list.png) | ![My mods in daylight colours](docs/page/daylight.png) |
+
 ## What you need
 
 - Windows 10 or 11, 64-bit.
@@ -50,6 +54,10 @@ The program is not signed, so Windows may show a warning the first time. Every r
 **Remove:** delete its folder. Your mods stay installed.
 
 ## What happens to a download
+
+Before anything is copied, you see which files a mod adds and what was checked:
+
+![The window before an install](docs/page/install.png)
 
 1. Only HTTPS. The SHA-256 is compared whenever the author's release or aVIary publishes one.
 2. aVIary signs its list of reviewed mods. Mangrove checks that signature and does not use a list that somebody else changed.
