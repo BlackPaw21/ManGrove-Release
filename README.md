@@ -116,6 +116,16 @@ No account and no telemetry. Mangrove contacts the five lists above, the pages t
     Mangrove.exe --runner PROGRAM list
     Mangrove.exe version
 
+## Source code
+
+The whole program is on this page, under the MIT licence. To build it yourself you need [Rust](https://rustup.rs) and the Visual C++ build tools. Version 1.100.1 is the one GitHub builds with; with 1.101 one test fails.
+
+    rustup toolchain install 1.100.1
+    cargo +1.100.1 test --locked
+    cargo +1.100.1 build --release --locked
+
+The program is then `target\release\mangrove.exe`. Each release brings its code here in one commit. The work in between, and GitHub's build of the downloads, happen in a private repository.
+
 ## Credits
 
 - The mod lists belong to [aVIary](https://aviary.at/mods/), [PortWatch](https://portwatch-vi.xyz/mods/), [GTA6-Mods.io](https://gta6-mods.io) and [GTA6-Mods.fr](https://gta6-mods.fr/en/). The mods belong to their authors, and downloads come from the authors' own releases.
