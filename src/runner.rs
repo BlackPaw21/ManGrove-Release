@@ -20,6 +20,8 @@ use std::{
 pub struct Kind {
     pub id: String,
     pub name: String,
+    /// Who makes it. Two runners can share a name.
+    pub by: String,
     /// File names of its program, the usual one first.
     pub exe: Vec<String>,
     /// Other names under which the game runs.
@@ -68,6 +70,7 @@ pub fn parse(list: &Value) -> Vec<Kind> {
         let k = Kind {
             id: one(&b["id"]).to_lowercase(),
             name: one(&b["name"]),
+            by: one(&b["detect"]["repo"]).split('/').next().unwrap_or_default().into(),
             exe: programs(&b["exe"]),
             runs: programs(&b["processes"]).into_iter().filter(|p| !p.eq_ignore_ascii_case(base(&play))).collect(),
             mods: all(&b["mods_dirs"]).into_iter().find(|t| split(t).is_some())?,
@@ -119,10 +122,7 @@ pub fn find(kinds: &[Kind], picked: &Path) -> Runner {
     let sure = |(k, p): &&(&Kind, PathBuf)| !k.near.is_empty() && near(k, p);
     match all.iter().find(sure).or(all.iter().find(|(k, _)| k.near.is_empty())).or(all.first()) {
         Some((k, p)) => Runner::new((*k).clone(), p.clone()),
-        None => {
-            let kind = Kind { name: picked.file_stem().unwrap_or_default().to_string_lossy().into(), exe: vec![name(picked)], mods: "{exe}/mods".into(), ..Default::default() };
-            Runner::new(kind, picked.into())
-        }
+        None => Runner::unlisted(picked),
     }
 }
 
@@ -192,6 +192,12 @@ impl Runner {
         let mut r = Runner { kind, exe, ..Default::default() };
         r.mods = r.path(&r.kind.mods).unwrap_or_else(|| r.dir().join("mods"));
         r
+    }
+
+    /// One that aVIary does not list. It goes by the name of its program.
+    pub fn unlisted(exe: &Path) -> Runner {
+        let kind = Kind { name: exe.file_stem().unwrap_or_default().to_string_lossy().into(), exe: vec![name(exe)], mods: "{exe}/mods".into(), ..Default::default() };
+        Runner::new(kind, exe.into())
     }
 
     pub fn dir(&self) -> PathBuf {

@@ -442,6 +442,8 @@ pub struct App {
     offer: Option<Runner>,
     places: Vec<(PathBuf, usize)>,
     searching: bool,
+    /// The runner whose kind the user chose in Settings.
+    answered: PathBuf,
     /// Settings changed here that are not on disk yet, because a job has the folder.
     unsaved: Option<State>,
     /// Dropped files that wait for their turn.
@@ -633,6 +635,7 @@ impl App {
             offer: None,
             places,
             searching: false,
+            answered: PathBuf::new(),
             unsaved: None,
             brought: vec![],
             thumbs: HashMap::new(),
@@ -1813,22 +1816,6 @@ impl App {
                                 }
                             }
                         });
-                        // Several runners name their program alike, and only the user knows which one it is.
-                        let file = now.exe.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        let alike: Vec<&Kind> = self.kinds.iter().filter(|k| k.exe.iter().any(|e| e.eq_ignore_ascii_case(&file))).collect();
-                        let unlisted = now.kind.id.is_empty();
-                        if alike.len() + usize::from(unlisted) > 1 {
-                            look::pick(ui, "These have a program of the same name", 170.0, &format!("It is {}", now.kind.name), |ui| {
-                                if unlisted {
-                                    choice(ui, true, &format!("It is {}", now.kind.name));
-                                }
-                                for k in alike {
-                                    if choice(ui, k.id == now.kind.id, &format!("It is {}", k.name)).clicked() {
-                                        to = Some(Runner::new(k.clone(), now.exe.clone()));
-                                    }
-                                }
-                            });
-                        }
                         if ui.button("Add a runner").on_hover_text("Choose the program that runs the game").clicked() {
                             self.add_runner();
                             st = self.view.st.clone();
@@ -1849,6 +1836,38 @@ impl App {
                     });
                 });
                 ui.label(RichText::new(if st.runner.exe.as_os_str().is_empty() { "Choose the program that runs the game.".into() } else { st.runner.exe.display().to_string() }).small().color(p.soft));
+                // Several runners name their program alike, and only the user knows which one it is.
+                let now = self.view.st.runner.clone();
+                let file = now.exe.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let alike: Vec<Kind> = self.kinds.iter().filter(|k| k.exe.iter().any(|e| e.eq_ignore_ascii_case(&file))).cloned().collect();
+                let unlisted = now.kind.id.is_empty();
+                // Whoever just answered can still change the answer.
+                if !alike.is_empty() && (unlisted || alike.len() > 1 || self.answered == now.exe) {
+                    const OTHER: &str = "One that Mangrove does not know";
+                    let called = |k: &Kind| if k.by.is_empty() { k.name.clone() } else { format!("{} by {}", k.name, k.by) };
+                    let is = alike.iter().find(|k| k.id == now.kind.id);
+                    let mut to = None;
+                    ui.add_space(6.0);
+                    ui.label(format!("Several runners have a {file}. Yours is:"));
+                    ui.add_enabled_ui(self.busy.is_none(), |ui| {
+                        look::pick(ui, "Which runner this is", 280.0, &if unlisted { OTHER.into() } else { called(is.unwrap_or(&now.kind)) }, |ui| {
+                            for k in &alike {
+                                if choice(ui, k.id == now.kind.id, &called(k)).clicked() {
+                                    to = Some(Runner::new(k.clone(), now.exe.clone()));
+                                }
+                            }
+                            if choice(ui, unlisted, OTHER).clicked() {
+                                to = Some(Runner::unlisted(&now.exe));
+                            }
+                        });
+                    });
+                    ui.label(RichText::new("Mangrove uses this to say which mods work. If you are not sure, leave it.").small().color(p.soft));
+                    if let Some(r) = to.filter(|r| r.kind.id != now.kind.id) {
+                        self.answered = r.exe.clone();
+                        self.change_runner(r);
+                        st = self.view.st.clone();
+                    }
+                }
             });
             section(&mut a, "Launcher that Play opens", p, |ui| {
                 ui.horizontal(|ui| {

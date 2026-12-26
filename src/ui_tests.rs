@@ -142,9 +142,9 @@ impl Web {
         self.release("cat/two", "v1", &[("Day.zip", zip(&[("mods/two.dll", "day")])), ("Night.zip", zip(&[("mods/two.dll", "night")]))]);
         self.release("dan/speeds", "v1", &[("speeds.zip", zip(&[("fast/s.asi", "fast"), ("slow/s.asi", "slow")]))]);
         let index = serde_json::json!({"builds": [
-            {"id": "demo", "name": "Demo", "family": "one", "exe": ["demo.exe"], "mods_dirs": ["{exe}/mods"], "play": {"path": "{exe}/demo-launcher.exe"}},
+            {"id": "demo", "name": "Demo", "family": "one", "exe": ["demo.exe"], "mods_dirs": ["{exe}/mods"], "play": {"path": "{exe}/demo-launcher.exe"}, "detect": {"repo": "ann/demo"}},
             {"id": "lean", "name": "Lean", "family": "one", "exe": ["lean.exe"], "mods_dirs": ["{exe}/mods"], "exe_files": false},
-            {"id": "twin", "name": "Twin", "exe": ["demo.exe"], "mods_dirs": ["{exe}/mods"]}
+            {"id": "twin", "name": "Twin", "exe": ["demo.exe"], "mods_dirs": ["{exe}/mods"], "detect": {"repo": "zoe/twin"}}
         ], "mods": [{
             "id": "nitro", "name": "Nitro", "author": "Ann", "category": ["vehicles"], "stars": 50, "summary": {"en": "Boost for every car"},
             "requires": ["vise"], "claims": {"hotkeys": ["F9"]}, "how_to_use": {"en": "Hold the horn."},
@@ -852,11 +852,29 @@ fn settings() {
     w.press(Role::ComboBox, "Lean");
     w.click("Demo");
     assert!(w.on_disk().runner == first);
-    w.press(Role::ComboBox, "It is Demo");
-    w.click("It is Twin");
+    w.press(Role::ComboBox, "Demo by ann");
+    w.click("Twin by zoe");
     assert_eq!((&*w.on_disk().runner.kind.id, w.on_disk().others.len()), ("twin", 1), "the same program under another name");
-    w.press(Role::ComboBox, "It is Twin");
-    w.click("It is Demo");
+    let other = "One that Mangrove does not know";
+    w.press(Role::ComboBox, "Twin by zoe");
+    w.click(other);
+    assert_eq!((&*w.on_disk().runner.kind.id, &*w.on_disk().runner.kind.name, w.on_disk().others.len()), ("", "demo", 1), "one that nobody lists");
+    w.press(Role::ComboBox, other);
+    w.click("Demo by ann");
+    assert!(w.on_disk().runner == first, "every answer can be taken back");
+    // A program that one listed runner has is that runner, but whoever chose it can still take that back.
+    w.press(Role::ComboBox, "Demo");
+    w.click("Lean");
+    assert!(!w.says("Yours is:"));
+    let lean = w.on_disk().runner;
+    let odd = crate::runner::Runner::unlisted(&lean.exe);
+    w.app().change_runner(odd);
+    w.idle();
+    w.press(Role::ComboBox, other);
+    w.click("Lean");
+    assert!(w.on_disk().runner == lean && w.says("Yours is:"));
+    w.press(Role::ComboBox, "Lean");
+    w.click("Demo");
     w.go("Browse");
     assert!(w.says("Nitro, Vehicles") && w.says("Speeds, Loaders"));
     w.click("Works on Demo");
