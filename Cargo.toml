@@ -1,6 +1,6 @@
 [package]
 name = "mangrove"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.100"
 description = "A small mod manager for GTA VI story mode"

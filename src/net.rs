@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::Duration,
@@ -49,6 +49,13 @@ pub struct Release {
 struct Meta {
     etag: String,
     at: u64,
+}
+
+/// Several lists ask for the same page at once. Saved answers are read and written one at a time, or a save fails and a
+/// reader finds half a file. Nobody waits for the internet with this.
+fn my_turn() -> MutexGuard<'static, ()> {
+    static SAVED: Mutex<()> = Mutex::new(());
+    SAVED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn host(forge: &str) -> Res<&'static str> {
@@ -118,17 +125,21 @@ impl Net {
     /// `old_too`: an answer past its time is better than none. Not so for releases, where it hides an update.
     fn saved_or_fresh(&self, url: &str, ttl: u64, old_too: bool) -> Res<Vec<u8>> {
         let file = self.cache.join(&hex(&Sha256::digest(url))[..24]);
-        let meta: Meta = read_json(&file.with_extension("json")).unwrap_or_default();
-        let old = fs::read(&file).ok();
+        let (meta, old): (Meta, _) = {
+            let _turn = my_turn();
+            (read_json(&file.with_extension("json")).unwrap_or_default(), fs::read(&file).ok())
+        };
         if let Some(b) = old.as_ref().filter(|_| now().saturating_sub(meta.at) < ttl) {
             return Ok(b.clone());
         }
         match self.ask(url, if old.is_some() { &meta.etag } else { "" }) {
             Ok((None, etag)) => {
+                let _turn = my_turn();
                 write_json(&file.with_extension("json"), &Meta { etag, at: now() })?;
                 old.ok_or("Empty answer".into())
             }
             Ok((Some(b), etag)) => {
+                let _turn = my_turn();
                 fs::write(&file, &b).why("cache")?;
                 write_json(&file.with_extension("json"), &Meta { etag, at: now() })?;
                 Ok(b)

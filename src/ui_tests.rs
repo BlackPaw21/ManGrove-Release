@@ -526,6 +526,21 @@ fn what_nobody_reviewed_waits_for_the_button() {
     }
 }
 
+/// The five lists all need aVIary's blocklist, at the same moment. Whoever gets no answer would show what it blocks.
+#[test]
+fn many_can_ask_for_one_page_at_once() {
+    let web = Web::new();
+    web.put("example.com/list", "x".repeat(200_000));
+    let f = fake("at-once");
+    for round in 0..15 {
+        let net = Net::faked(f.dir.join(format!("cache-{round}")), &web.base);
+        let all: Vec<_> = (0..8).map(|n| (net.clone(), n % 2 * 7200)).map(|(net, ttl)| thread::spawn(move || net.get("https://example.com/list", ttl).map(|b| b.len()))).collect();
+        for t in all {
+            assert_eq!(t.join().unwrap(), Ok(200_000));
+        }
+    }
+}
+
 #[test]
 fn a_list_without_its_signature_is_not_used() {
     let (at, bad) = ("raw.githubusercontent.com/CrumbleCode/aVIary-registry/published/index.json", "bm90IGEgc2lnbmF0dXJl");
