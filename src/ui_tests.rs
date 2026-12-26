@@ -859,20 +859,26 @@ fn settings() {
     w.press(Role::ComboBox, "Twin by zoe");
     w.click(other);
     assert_eq!((&*w.on_disk().runner.kind.id, &*w.on_disk().runner.kind.name, w.on_disk().others.len()), ("", "demo", 1), "one that nobody lists");
+    // The next start keeps that answer. Without one it names the runner from the registry.
+    let odd = w.on_disk().runner;
+    for (told, id) in [(true, ""), (false, "demo")] {
+        let next = window(&format!("settings-next-{told}"), |f, _| f.c.st.runner = Runner { told, ..odd.clone() });
+        assert_eq!(next.on_disk().runner.kind.id, id);
+    }
     w.press(Role::ComboBox, other);
     w.click("Demo by ann");
-    assert!(w.on_disk().runner == first, "every answer can be taken back");
+    assert!(w.on_disk().runner == Runner { told: true, ..first }, "every answer can be taken back");
     // A program that one listed runner has is that runner, but whoever chose it can still take that back.
     w.press(Role::ComboBox, "Demo");
     w.click("Lean");
     assert!(!w.says("Yours is:"));
     let lean = w.on_disk().runner;
-    let odd = crate::runner::Runner::unlisted(&lean.exe);
+    let odd = Runner::unlisted(&lean.exe);
     w.app().change_runner(odd);
     w.idle();
     w.press(Role::ComboBox, other);
     w.click("Lean");
-    assert!(w.on_disk().runner == lean && w.says("Yours is:"));
+    assert!(w.on_disk().runner == Runner { told: true, ..lean } && w.says("Yours is:"));
     w.press(Role::ComboBox, "Lean");
     w.click("Demo");
     w.go("Browse");

@@ -46,6 +46,8 @@ pub struct Runner {
     pub exe: PathBuf,
     /// Fixed when it was chosen, so that files are found again whatever the registry says later.
     pub mods: PathBuf,
+    /// The user said in Settings which kind it is, so nothing guesses again.
+    pub told: bool,
 }
 
 fn local() -> PathBuf {

@@ -442,8 +442,6 @@ pub struct App {
     offer: Option<Runner>,
     places: Vec<(PathBuf, usize)>,
     searching: bool,
-    /// The runner whose kind the user chose in Settings.
-    answered: PathBuf,
     /// Settings changed here that are not on disk yet, because a job has the folder.
     unsaved: Option<State>,
     /// Dropped files that wait for their turn.
@@ -635,7 +633,6 @@ impl App {
             offer: None,
             places,
             searching: false,
-            answered: PathBuf::new(),
             unsaved: None,
             brought: vec![],
             thumbs: HashMap::new(),
@@ -756,7 +753,7 @@ impl App {
                     self.kinds = k;
                     let r = &self.view.st.runner;
                     // The first start finds one in its usual place. One chosen without the registry gets its name.
-                    let new = if r.exe.as_os_str().is_empty() { runner::usual(&self.kinds) } else { Some(runner::find(&self.kinds, &r.exe)).filter(|n| r.kind.id.is_empty() && n.same(r) && n != r) };
+                    let new = if r.exe.as_os_str().is_empty() { runner::usual(&self.kinds) } else { Some(runner::find(&self.kinds, &r.exe)).filter(|n| r.kind.id.is_empty() && !r.told && n.same(r) && n != r) };
                     if let Some(r) = new {
                         self.change_runner(r);
                     }
@@ -1841,8 +1838,8 @@ impl App {
                 let file = now.exe.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let alike: Vec<Kind> = self.kinds.iter().filter(|k| k.exe.iter().any(|e| e.eq_ignore_ascii_case(&file))).cloned().collect();
                 let unlisted = now.kind.id.is_empty();
-                // Whoever just answered can still change the answer.
-                if !alike.is_empty() && (unlisted || alike.len() > 1 || self.answered == now.exe) {
+                // Whoever answered can still change the answer.
+                if !alike.is_empty() && (unlisted || alike.len() > 1 || now.told) {
                     const OTHER: &str = "One that Mangrove does not know";
                     let called = |k: &Kind| if k.by.is_empty() { k.name.clone() } else { format!("{} by {}", k.name, k.by) };
                     let is = alike.iter().find(|k| k.id == now.kind.id);
@@ -1863,8 +1860,7 @@ impl App {
                     });
                     ui.label(RichText::new("Mangrove uses this to say which mods work. If you are not sure, leave it.").small().color(p.soft));
                     if let Some(r) = to.filter(|r| r.kind.id != now.kind.id) {
-                        self.answered = r.exe.clone();
-                        self.change_runner(r);
+                        self.change_runner(Runner { told: true, ..r });
                         st = self.view.st.clone();
                     }
                 }
