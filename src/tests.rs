@@ -53,6 +53,77 @@ pub fn m(tag: &str) -> Mod {
     Mod { name: "Fast".into(), tag: tag.into(), ..Default::default() }
 }
 
+/// Pages of the mod sites, cut down to what Mangrove reads in them.
+pub mod page {
+    use serde_json::{Value, json};
+
+    /// What a page says about its mod in the form made for programs.
+    fn about(name: &str, by: &str, version: &str, more: Value) -> String {
+        let mut v = json!({"@context": "https://schema.org", "@type": "SoftwareApplication", "name": name, "author": {"@type": "Person", "name": by},
+            "description": format!("All about {name}"), "softwareVersion": version, "datePublished": "2026-12-01", "dateModified": "2026-12-02"});
+        v.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
+        format!("<script type=\"application/ld+json\">\n{v}\n</script>")
+    }
+
+    /// A page of GTA6-Mods.io. `home` is the repository that its button leads to, `file` whether the site has the file itself.
+    pub fn io(slug: &str, name: &str, by: &str, version: &str, home: &str, file: bool, needs: &[(&str, &str)]) -> String {
+        let button = home.split_once('/').map_or(String::new(), |(o, r)| format!(r#"f\":\"/out\",\"link\":{{\"owner\":\"{o}\",\"repo\":\"{r}\",\"kind\":\"release\"}}"#));
+        let file = if file { format!(r#"<a href="/api/v1/mods/{slug}/download?v={version}" rel="nofollow">Download</a><dt class="text-fg-muted">Virus scan</dt><dd class="text-right text-fg">Scanned and hash-verified</dd>"#) } else { String::new() };
+        let needs: String = needs.iter().map(|(id, name)| format!(r#"<li class="grid"><a href="/mods/{id}"><span class="text-sm font-medium text-fg">{name}</span></a></li>"#)).collect();
+        format!(r#"{}{button}{file}<div data-testid="mod-dependencies"><ul>{needs}</ul></div>"#, about(name, by, version, Value::Null))
+    }
+
+    /// A page of GTA6-Mods.fr.
+    pub fn fr(version: &str, home: &str) -> String {
+        let home = if home.is_empty() { String::new() } else { format!(r#"<a href="{home}"><span class="elementor-icon-list-text">GitHub repository</span></a>"#) };
+        format!(r#"<style>.version1 {{}}</style><div class="elementor-heading-title">Version</div><div class="elementor-element version1 elementor-widget"><div class="elementor-heading-title elementor-size-default">{version}</div></div>{home}"#)
+    }
+
+    /// One mod in the list of ViceMods: the line for programs and the tile.
+    pub fn vice_card(slug: &str, name: &str, by: &str, kind: &str) -> String {
+        let page = format!("https://vicemods.net/mods/{slug}");
+        let list = json!({"@context": "https://schema.org", "@type": "ItemList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": name, "url": page}]});
+        format!(
+            r#"<script type="application/ld+json">{list}</script><article class="card"><img  src="https://vicemods.net/storage/{slug}.jpg"  srcset="https://vicemods.net/storage/small/{slug}.webp 480w" alt="{name}">
+            <span class="badge" style="--tint:#5bcee6"><svg class="i"><path d="M2"/></svg> {kind}</span><h3><a class="titlelink" href="{page}" title="{name}">{name}</a></h3><p class="desc">All about {name}</p>
+            <div class="author"><span class="avatar"><span aria-hidden="true">KA</span></span> <span class="trunc">{by}</span></div><span title="Downloads"><svg></svg><span class="sr">Downloads:</span>1,204</span>
+            <span class="end" title="Added Dec 1, 2026"><span class="sr">Added</span>1mo ago</span></article>"#
+        )
+    }
+
+    /// A page of ViceMods. `file` is the name and the checksum of the file that the site has itself, `scan` its virus result.
+    pub fn vice(slug: &str, name: &str, by: &str, version: &str, home: &str, file: Option<(&str, &str)>, scan: &str, needs: &[(&str, &str)]) -> String {
+        let link = format!("https://vicemods.net/mods/{slug}/download/7");
+        let row = |version: &str, pill: &str| {
+            format!(
+                r#"<summary class="vh"><strong>{version}</strong> {pill}<a class="btn" href="{link}" aria-label="Download"><svg></svg> <span>Download</span></a></summary><div class="log prose"><ul><li>New in {version}</li></ul></div>"#
+            )
+        };
+        let away = if file.is_none() { r#"<span class="pill mut">External link</span>"# } else { "" };
+        let rows = row(version, &format!(r#"<span class="pill">Current</span> {away}"#)) + &row("0.1", r#"<span class="pill mut">External link</span>"#);
+        let facts = file.map_or("<dt>Hosting</dt><dd>External link</dd>".into(), |(file, sha)| {
+            format!(r#"<dt>Size</dt><dd>7 KB</dd> <dt>File</dt><dd title="{file}">{file}</dd> <dt>SHA-256</dt><dd title="{sha}">{}…</dd> <dt>Virus scan</dt><dd><a class="pill scan" title="View the full VirusTotal report"><svg></svg> {scan}</a> </dd>"#, &sha[..16])
+        });
+        let needs: String = needs.iter().map(|(link, name)| format!(r#"<li class="req"><span class="grow"> <strong> <a href="{link}">{name}</a> </strong> <span class="sub">Required</span></span></li>"#)).collect();
+        let about = about(name, by, version, json!({"isBasedOn": home}));
+        format!(r#"{about}<section class="part" id="versions">{rows}</section><section class="panel dl" id="download"><ul class="reqs">{needs}</ul><dl class="meta">{facts}</dl></section>"#)
+    }
+
+    /// One mod in the list of LibertyCity. `when` is "Uploaded" for a new one, and "Updated" for one that was changed.
+    pub fn liberty_row(number: u32, name: &str, by: &str, when: &str, date: &str) -> String {
+        format!(
+            r#"<div class="fileblock  menup"> <h3><a class="a_title pjx"  href="https://libertycity.net/files/gta-6/{number}-a-mod.html">{name}</a></h3><li data-thumb="https://files.libertycity.net/{number}.webp">
+            <span class="p_title">Author:</span> <a title="{by}">{by}</a><span class="p_title">{when}:</span> <div class="p_value">{date}</div><span class="p_title">Downloads:</span> <div class="p_value">6.1K</div><div class="desk_only">All about {name}</div>"#
+        )
+    }
+
+    /// A page of LibertyCity. Only a browser gets the file.
+    pub fn liberty(name: &str, by: &str, version: &str, file: &str, sha: &str) -> String {
+        let about = about(name, by, "", json!({"description": format!("Download {name} for GTA 6. All about {name}, and more.")}));
+        format!(r#"{about}<li class="internal"><div class="filenote">{version}</div><span class="filename">{file}</span><div class="virustotal green"><a href="https://www.virustotal.com/gui/file/{sha}" target="_blank">view report</a></div></li>"#)
+    }
+}
+
 #[test]
 fn install_update_switch_undo_remove() {
     let mut f = fake("life");
@@ -195,6 +266,124 @@ fn read_only_files_are_no_obstacle() {
     lock(&f.c.st.runner.at("mods/a.dll"));
     f.c.uninstall("x").unwrap();
     assert_eq!(f.at("mods/a.dll"), None);
+}
+
+#[test]
+fn what_the_runner_deletes_comes_back_from_staging() {
+    let mut f = fake("staging");
+    let quiet = |_: String| ();
+    let all = ["scripts/x.luau", "scripts/x/x.ini", "scripts/x/a.wav"];
+    let page = Mod { repo: "a/x".into(), ..m("v1") };
+    let p = f.puts(&[(all[0], "code"), (all[1], "k=1"), (all[2], "sound")]);
+    f.c.install("github:a/x", page.clone(), &p).unwrap();
+    // Everything went through staging, even before the first look at it.
+    let dir = f.c.staged(&f.c.st.runner, "github:a/x", &page);
+    assert_eq!(all.map(|x| fs::read_to_string(dir.join(x)).unwrap()), ["code", "k=1", "sound"]);
+    // A mod that was managed where it lay is staged too, and changed settings follow.
+    let mine = Mod { name: "Mine".into(), ..Default::default() };
+    f.c.adopt("local:old", mine.clone(), &["mods/old.dll".into()]).unwrap();
+    write(&f.c.st.runner.at(all[1]), "k=22");
+    f.c.set_on("github:a/x", false).unwrap();
+    f.c.stage(&quiet).unwrap();
+
+    // The runner replaces its folders. Nothing whole is left, so nothing staged changes.
+    let wipe = |f: &Fake| ["scripts", "mods"].iter().for_each(|d| fs::remove_dir_all(f.c.st.runner.at(d)).unwrap());
+    wipe(&f);
+    f.reopen();
+    f.c.stage(&quiet).unwrap();
+    for id in ["github:a/x", "local:old"] {
+        assert!(f.c.restore(id).unwrap() && f.c.missing(id).is_empty(), "{id}");
+    }
+    assert_eq!((f.at("scripts/.disabled/x.luau"), f.at(all[1]), f.at(all[2])), (Some("code".into()), Some("k=22".into()), Some("sound".into())), "it was off, so it is off again");
+    assert_eq!((f.at("mods/old.dll"), f.c.is_on("local:old")), (Some("stray".into()), Some(true)));
+
+    // A staged program that is not as shipped is never put into the game.
+    wipe(&f);
+    write(&dir.join(all[0]), "evil");
+    let before = f.tree();
+    assert!(!f.c.restore("github:a/x").unwrap() && f.tree() == before);
+
+    // Only versions that are installed stay, and a removed mod goes from staging as well.
+    let p = f.puts(&[(all[0], "code 2")]);
+    f.c.install("github:a/x", Mod { tag: "v2".into(), ..page }, &p).unwrap();
+    f.c.stage(&quiet).unwrap();
+    assert!(!dir.exists());
+    f.c.uninstall("github:a/x").unwrap();
+    f.c.stage(&quiet).unwrap();
+    assert_eq!(walk(&f.c.home.join("staging")).len(), 1, "the other mod");
+}
+
+#[test]
+fn what_a_mod_made_comes_back_with_it() {
+    let mut f = fake("extras");
+    let page = |name: &str, tag: &str| Mod { name: name.into(), tag: tag.into(), repo: format!("a/{name}"), ..Default::default() };
+    let p = f.puts(&[("scripts/big_bang.luau", "bang")]);
+    f.c.install("github:a/bang", page("bang", "v1"), &p).unwrap();
+    let p = f.puts(&[("scripts/big_bang_plus.luau", "plus")]);
+    f.c.install("github:a/plus", page("plus", "v1"), &p).unwrap();
+    let mine = ["scripts/.data/big_bang.json", "scripts/BigBangAudio/deep/boom.wav", "scripts/big_bang.ini"];
+    let others = ["scripts/big_bang.log", "scripts/big_bang.log.previous", "scripts/examples/a.txt", "scripts/big_bang_two.luau"];
+    let plus = "scripts/.data/big_bang_plus.json";
+    mine.iter().chain(&others).chain([&plus]).for_each(|x| write(&f.c.st.runner.at(x), "one"));
+    f.c.stage(&|_| ()).unwrap();
+    write(&f.c.st.runner.at(mine[0]), "changed");
+    f.c.stage(&|_| ()).unwrap();
+    let found: Vec<_> = f.c.extras().into_iter().filter(|x| x.0 == "github:a/plus").map(|x| x.1).collect();
+    assert_eq!(found, [plus], "the longer name wins");
+
+    // Deleting its settings starts it fresh, and nothing brings them back then.
+    fs::remove_file(f.c.st.runner.at(mine[2])).unwrap();
+    assert!(f.c.lost_extras("github:a/bang").is_empty());
+
+    // From staging, and in the same way when the mod is downloaded again or updated instead.
+    for how in ["restore", "v1", "v2"] {
+        fs::remove_dir_all(f.c.st.runner.at("scripts")).unwrap();
+        f.c.stage(&|_| ()).unwrap();
+        // The mod already made new ones, which stay.
+        write(&f.c.st.runner.at(mine[2]), "newer");
+        if how == "restore" {
+            assert!(f.c.restore("github:a/bang").unwrap());
+        } else {
+            let p = f.puts(&[("scripts/big_bang.luau", how)]);
+            f.c.install("github:a/bang", page("bang", how), &p).unwrap();
+        }
+        assert_eq!(mine.map(|x| f.at(x).unwrap()), ["changed", "one", "newer"], "{how}");
+        assert!(others.iter().chain([&plus]).all(|x| f.at(x).is_none()), "{how}");
+    }
+    // Undo takes them away again, as it was before.
+    let last = f.c.history()[0].dir.clone();
+    f.c.undo(&last).unwrap();
+    assert!(f.at(mine[0]).is_none() && f.at(mine[2]).is_some());
+}
+
+/// An update of the runner can empty the folders. Whoever then gets a new download still has the old settings.
+#[test]
+fn settings_survive_a_lost_folder_and_a_download() {
+    let mut f = fake("settings-back");
+    let (code, ini, txt) = ("scripts/x.luau", "scripts/x.ini", "scripts/x.txt");
+    let get = |f: &mut Fake, v: &str| {
+        let p = f.puts(&[(code, v), (ini, "k=1"), (txt, v)]);
+        f.c.install("github:a/x", Mod { repo: "a/x".into(), ..m(v) }, &p).unwrap().concat()
+    };
+    get(&mut f, "v1");
+    write(&f.c.st.runner.at(ini), "k=22");
+    f.c.stage(&|_| ()).unwrap();
+    for v in ["v1", "v2", "v3"] {
+        fs::remove_dir_all(f.c.st.runner.at("scripts")).unwrap();
+        assert_eq!(get(&mut f, v), "Kept your settings in x.ini");
+        assert_eq!([code, ini, txt].map(|x| f.at(x).unwrap()), [v, "k=22", v]);
+        assert!(f.c.changed("github:a/x") == [ini] && f.c.missing("github:a/x").is_empty());
+        f.c.stage(&|_| ()).unwrap();
+    }
+    // Undo leaves the folder as it was.
+    let last = f.c.history()[0].dir.clone();
+    f.c.undo(&last).unwrap();
+    assert!(f.at(ini).is_none());
+    get(&mut f, "v3");
+    f.c.stage(&|_| ()).unwrap();
+    // Whoever deletes only the settings wants new ones.
+    fs::remove_file(f.c.st.runner.at(ini)).unwrap();
+    assert_eq!((get(&mut f, "v3").as_str(), f.at(ini).unwrap().as_str()), ("", "k=1"));
 }
 
 #[test]
@@ -546,6 +735,54 @@ fn zips_cannot_reach_outside() {
     assert!(!f.dir.join("a.asi").exists() && !f.dir.join("b").exists());
 }
 
+/// Windows' own tar opens these. The test makes them with it, so it does nothing on a Windows whose tar cannot do that.
+#[test]
+fn opens_other_archives() {
+    let f = fake("seven");
+    let from = f.dir.join("from");
+    write(&from.join("mods/lamp.dll"), "lamp");
+    write(&from.join("readme.txt"), "hi");
+    let make = |name: &str, args: &[&str]| {
+        let p = f.dir.join(name);
+        let ok = std::process::Command::new(r"C:\Windows\System32\tar.exe").current_dir(&from).args(["--format", "7zip", "-cf"]).arg(&p).args(args).output().is_ok_and(|o| o.status.success());
+        ok.then_some(p)
+    };
+    let Some(good) = make("good.7z", &["mods", "readme.txt"]) else { return };
+    assert_eq!(net::unpack(&good, &f.dir.join("a")).unwrap(), ["mods/lamp.dll", "readme.txt"]);
+    assert_eq!(fs::read_to_string(f.dir.join("a/mods/lamp.dll")).unwrap(), "lamp");
+    // Its first letters count, not its name.
+    fs::copy(&good, f.dir.join("odd.zip")).unwrap();
+    assert_eq!(net::unpack(&f.dir.join("odd.zip"), &f.dir.join("b")).unwrap().len(), 2);
+    // Neither name can be written with the letters of every computer.
+    let far = f.dir.join("\u{43d}\u{43e}\u{447}\u{44c} \u{591c} \u{e9}");
+    fs::create_dir_all(&far).unwrap();
+    fs::copy(&good, far.join("\u{43c}\u{43e}\u{434}.7z")).unwrap();
+    assert_eq!(net::unpack(&far.join("\u{43c}\u{43e}\u{434}.7z"), &far.join("x")).unwrap(), ["mods/lamp.dll", "readme.txt"]);
+    // Nothing gets out of its folder, and a damaged one says so.
+    let evil = make("evil.7z", &["-P", "../from/readme.txt"]).unwrap();
+    assert!(net::unpack(&evil, &f.dir.join("c/d")).unwrap_err().contains("evil.7z") && !f.dir.join("c/from").exists());
+    let half = fs::read(&good).unwrap();
+    fs::write(f.dir.join("half.7z"), &half[..half.len() / 2]).unwrap();
+    assert!(net::unpack(&f.dir.join("half.7z"), &f.dir.join("e")).unwrap_err().contains("Unpack it yourself"));
+    // Windows cannot make a .rar, so these were put together by hand, byte by byte: the old kind and the new one.
+    let old = b"Rar!\x1a\x07\x00\xcf\x90s\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00\x01\x86t\x00\x80-\x00\x04\x00\x00\x00\x04\x00\x00\x00\x02fR\xf7\x99\x00\xa0!Z\x140\x0d\x00 \x00\x00\x00mods\\lamp.dlllamp\xa6\xeet\x00\x80*\x00\x02\x00\x00\x00\x02\x00\x00\x00\x02\xac*\x93\xd8\x00\xa0!Z\x140\x0a\x00 \x00\x00\x00readme.txthi\xc4={\x00@\x07\x00";
+    let new = b"Rar!\x1a\x07\x01\x00\xc5\x1a32\x03\x01\x00\x00\xa0\xfc\x8e\xd6\x1a\x02\x02\x04\x04\x04 fR\xf7\x99\x00\x00\x0dmods/lamp.dlllamp\xca\x18\xd1\xe0\x17\x02\x02\x02\x04\x02 \xac*\x93\xd8\x00\x00\x0areadme.txthi\x19\xb2:5\x03\x05\x00\x00";
+    for (i, rar) in [&old[..], &new[..]].iter().enumerate() {
+        let (p, to) = (f.dir.join(format!("{i}.rar")), f.dir.join(format!("rar{i}")));
+        fs::write(&p, rar).unwrap();
+        assert_eq!(net::unpack(&p, &to).unwrap(), ["mods/lamp.dll", "readme.txt"]);
+        assert_eq!(fs::read_to_string(to.join("mods/lamp.dll")).unwrap(), "lamp");
+    }
+    // The same with "../out.txt" in it.
+    let old = b"Rar!\x1a\x07\x00\xcf\x90s\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00(9t\x00\x80*\x00\x02\x00\x00\x00\x02\x00\x00\x00\x02\xac*\x93\xd8\x00\xa0!Z\x140\x0a\x00 \x00\x00\x00..\\out.txthi\xc4={\x00@\x07\x00";
+    let new = b"Rar!\x1a\x07\x01\x00\xc5\x1a32\x03\x01\x00\x007Y+\x93\x17\x02\x02\x02\x04\x02 \xac*\x93\xd8\x00\x00\x0a../out.txthi\x19\xb2:5\x03\x05\x00\x00";
+    for (i, rar) in [&old[..], &new[..]].iter().enumerate() {
+        let p = f.dir.join(format!("evil{i}.rar"));
+        fs::write(&p, rar).unwrap();
+        assert!(net::unpack(&p, &f.dir.join("h/i")).is_err() && !f.dir.join("h/out.txt").exists());
+    }
+}
+
 /// Needs the internet: `cargo test -- --ignored`.
 #[test]
 #[ignore]
@@ -807,4 +1044,25 @@ fn saves_go_to_another_runner() {
     fs::rename(lean.at("data/T1/saves"), lean.at("data/T1/saves.mangrove-old")).unwrap();
     f.reopen();
     assert_eq!(there("data/T1/saves/me/game/s1").unwrap(), "lean");
+}
+
+#[test]
+fn vicehook_plugins_go_where_vise_loads_them() {
+    use crate::sources::{Card, Item};
+    let f = fake("beside-vise");
+    let (at, puts) = (|r: &str| f.c.st.runner.at(r), |r: &[&str]| r.iter().map(|x| (x.to_string(), x.to_string())).collect::<Vec<_>>());
+    let item = |need: &str| Item { card: Some(Card { needs: vec![need.into()], ..Default::default() }), ..Default::default() };
+    let wheel = puts(&["mods/Wheel.asi", "mods/Wheel.ini", "mods/Wheel/skins/a.png"]);
+    let goes = |it: &Item, p: &[(String, String)]| crate::flow::for_vise(&f.c.st, it, p);
+    assert!(!goes(&item("vicehook"), &wheel), "no VISE here");
+    write(&at("vise_core.dll"), "vise");
+    write(&at("ViceHook.dll"), "vise's own");
+    assert!(goes(&item("vicehook"), &wheel));
+    assert!(!goes(&item("other"), &wheel) && !goes(&Item::default(), &wheel), "the runner loads these itself");
+    assert!(!goes(&item("vicehook"), &puts(&["mods/a.dll", "mods/packs/b.asi"])), "VISE only loads .asi files");
+    let moved: Vec<_> = wheel.iter().map(|x| crate::flow::to_plugins(&x.1)).collect();
+    assert_eq!(moved, ["plugins/Wheel.asi", "plugins/Wheel.ini", "plugins/Wheel/skins/a.png"]);
+    assert_eq!(crate::flow::to_plugins("scripts/a.luau"), "scripts/a.luau");
+    write(&at("mods/ViceHook.dll"), "the real one");
+    assert!(!goes(&item("vicehook"), &wheel), "the real ViceHook loads them from mods");
 }

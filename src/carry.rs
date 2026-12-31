@@ -3,7 +3,7 @@
 use crate::{
     cli::item_of,
     core::{Mod, State, VISE, allowed, placed},
-    flow::against,
+    flow::{self, against},
     runner::{Kind, Runner},
     sources::Item,
 };
@@ -90,13 +90,17 @@ impl Trip<'_> {
     /// The mods it does not work without, by id and name. VISE brings ViceHook along.
     fn needs(&self, id: &str, m: &Mod, it: &Item) -> Vec<(String, String)> {
         let vise = || (VISE.to_string(), "VISE".to_string());
-        let has = |id: &String| self.mine.contains_key(id) || self.to.mods.contains_key(id);
+        // An installed mod keeps the id it was installed under.
+        let here = |i: &Item| self.mine.keys().chain(self.to.mods.keys()).find(|id| i.is(id)).cloned();
         let named = |card: &String| match self.list.iter().find(|i| i.card.as_ref().is_some_and(|c| c.id == *card)) {
-            Some(i) if card != "vicehook" || has(&i.id) => (i.id.clone(), i.name.clone()),
+            Some(i) if card != "vicehook" || here(i).is_some() => (here(i).unwrap_or(i.id.clone()), i.name.clone()),
             _ if card == "vicehook" || card == "vise" => vise(),
             _ => (card.clone(), card.clone()),
         };
-        let mut all: Vec<_> = it.card.iter().flat_map(|c| &c.needs).map(named).chain(scripts(m).then(vise)).collect();
+        // Without a review its page tells. What no site lists may well be the runner.
+        let told = if it.card.is_some() { vec![] } else { flow::needs(it, self.list) };
+        let told = told.iter().filter_map(|(name, i)| i.map(|i| if name == "ViceHook" && here(i).is_none() { vise() } else { (here(i).unwrap_or(i.id.clone()), i.name.clone()) }));
+        let mut all: Vec<_> = it.card.iter().flat_map(|c| &c.needs).map(named).chain(told).chain(scripts(m).then(vise)).collect();
         all.retain(|n| n.0 != id);
         all
     }
@@ -138,11 +142,11 @@ impl Trip<'_> {
                     return Err(format!("{name} already has a file {f}."));
                 }
             }
-            if fetch && !it.direct() {
+            if fetch && flow::by_hand(it, m) {
                 return Err(format!("This file was made for {home}. Get the one for {name} from its page."));
             }
         }
-        if let Some((_, o)) = self.to.mods.iter().find(|(o, _)| self.list.iter().any(|i| i.id == **o && against(it, i))) {
+        if let Some((_, o)) = self.to.mods.iter().find(|(o, _)| self.list.iter().any(|i| i.is(o) && against(it, i))) {
             return Ok((Fit::Doubt, format!("It does not work together with {}, which is there.", o.name)));
         }
         if let Some((_, n)) = self.needs(id, m, it).iter().find(|(n, _)| !self.mine.contains_key(n) && !self.to.mods.contains_key(n)) {
@@ -196,7 +200,7 @@ mod tests {
             let puts = f.puts(&files.iter().map(|x| (*x, "text")).collect::<Vec<_>>());
             f.c.install(id, Mod { name: id.into(), tag: "v1".into(), ..m }, &puts).unwrap();
         };
-        for (id, file) in [("plain", "mods/plain.dll"), ("good", "mods/good.dll"), ("bad", "mods/bad.dll"), ("foe", "mods/foe.dll"), ("lost", "mods/lost.dll"), ("taken", "mods/taken.dll"), ("asks", "mods/asks.dll"), ("wants", "mods/wants.dll"), ("script", "scripts/s.luau"), ("same", "mods/same.dll")] {
+        for (id, file) in [("plain", "mods/plain.dll"), ("good", "mods/good.dll"), ("bad", "mods/bad.dll"), ("foe", "mods/foe.dll"), ("lost", "mods/lost.dll"), ("taken", "mods/taken.dll"), ("asks", "mods/asks.dll"), ("wants", "mods/wants.dll"), ("script", "scripts/s.luau"), ("same", "mods/same.dll"), ("page", "mods/page.dll"), ("hook", "mods/hook.dll")] {
             add(id, &[file], Mod::default());
         }
         add("made", &["mods/made.dll"], Mod { asset: "made-demo.zip".into(), repo: "a/made".into(), forge: "github".into(), ..Default::default() });
@@ -208,6 +212,9 @@ mod tests {
         let list = [
             item("good", &[("kin", true), ("far", true)], None), item("bad", &[("kin", false), ("far", true)], None), item("foe", &[], card("c-foe", &[], &[])), item("rival", &[], card("c-rival", &[], &["c-foe"])),
             item("asks", &[], card("c-asks", &["c-good2"], &[])), item("wants", &[], card("c-wants", &["vicehook", "c-foe"], &[])), Item { repo: "a/made".into(), forge: "github".into(), ..item("made", &[], None) },
+            // What only their pages say.
+            Item { needs: vec![(String::new(), "Some runner".into()), ("two".into(), "Two".into())], ..item("page", &[], None) }, item("two", &[], None),
+            Item { needs: vec![(String::new(), "ViceHook 0.20.0".into())], ..item("hook", &[], None) }, item("github:0x000null/vicehook", &[], None),
         ];
         let there = [("rival", "mods/rival.dll"), ("squat", "mods/taken.dll"), ("same", "mods/same.dll")];
         let there = there.map(|(id, file)| (id.to_string(), Mod { name: id.into(), tag: "v2".into(), files: [(file.to_string(), String::new())].into(), ..Default::default() }));
@@ -225,6 +232,8 @@ mod tests {
         is("taken", Fit::Never, false, "squat already uses mods/taken.dll there");
         is("asks", Fit::Doubt, false, "needs c-good2, which is on neither");
         is("script", Fit::Likely, true, "same base");
+        is("page", Fit::Doubt, false, "needs two, which is on neither");
+        is("hook", Fit::Likely, true, "same base");
         is("same", Fit::There, false, "Already there, as v2");
         is("made", Fit::Likely, true, "The file for Kin is downloaded");
         is("only", Fit::Never, false, "made for Demo");

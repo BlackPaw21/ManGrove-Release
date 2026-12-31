@@ -25,6 +25,10 @@ pub const UPDATED: &str = "--updated";
 /// The program was replaced: `main` opens the new one once the window is closed.
 pub static RESTART: AtomicBool = AtomicBool::new(false);
 
+/// Mangrove's other page, in case the one on GitHub is ever gone. Nothing is installed from there by itself.
+pub const SPARE: &str = "https://git.gtahub.st/BlackPaw21/Mangrove-Official";
+pub const GONE: &str = "Mangrove's page on GitHub is gone. Settings links its other page.";
+
 fn repo() -> &'static str {
     PAGE.trim_start_matches("https://github.com/")
 }
@@ -33,7 +37,8 @@ fn repo() -> &'static str {
 pub fn newest(net: &Net) -> Res<Option<String>> {
     match net.newest("github", repo()) {
         Ok(tag) => Ok(newer(&tag, VERSION).then_some(tag)),
-        Err(e) if e.ends_with("answered 404") || e.ends_with("has no release") => Err("There is no published Mangrove release yet.".into()),
+        Err(e) if e.ends_with("answered 404") => Err(GONE.into()),
+        Err(e) if e.ends_with("has no release") => Err("There is no published Mangrove release yet.".into()),
         Err(e) => Err(e),
     }
 }

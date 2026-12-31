@@ -6,26 +6,26 @@ use crate::{
     core::{self, Core, Mod, Res, SaveCopy, State, Undo, VISE, Why, now},
     flow::{self, Ready, Step, Want},
     look::{self, Glyph, PLUM, Pal, Quad, act, body, bold, button, chip, choice, mark, pal, section, setting, switch, title},
-    net::Net,
+    net::{FRESH, Net},
     own,
-    plan::same_file,
+    plan::{TYPES, same_file},
     runner::{self, Kind, Runner},
-    sources::{self, ELSEWHERE, Item, KINDS, Src},
+    sources::{self, Held, Item, KINDS, Src},
 };
 use eframe::egui::{
     self, Align, Color32, ColorImage, Context, CursorIcon, Frame, Key, Label, Layout, Margin, Modal, Panel, Rect, RichText, Role, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, TryLockError,
-        atomic::Ordering::Relaxed,
+        atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const THUMB: (u32, u32) = (480, 270);
@@ -39,6 +39,10 @@ const TINTS: [Color32; 5] = [Color32::WHITE, Color32::from_rgb(255, 205, 222), C
 const POSTER: &str = "poster ";
 /// Over the picture of a mod that is off.
 const NIGHT: Color32 = Color32::from_rgb(78, 70, 132);
+/// How long Mangrove watches for a file that a browser fetches.
+const PATIENCE: Duration = Duration::from_secs(30 * 60);
+/// The time between two looks for it.
+const STEP: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 2000 });
 
 struct Row {
     id: String,
@@ -60,9 +64,10 @@ impl Row {
     /// Its state in a few words, and whether that is a problem.
     fn say(&self) -> (String, bool) {
         let tag = &self.m.tag;
+        let and = if tag.is_empty() { String::new() } else { format!(", {tag}") };
         match (&*self.m.author, &**tag) {
-            _ if self.missing > 0 => (format!("{} missing. Reinstall it to repair.", plural(self.missing as u64, "file")), true),
-            _ if self.on == Some(false) => ("Off".into(), false),
+            _ if self.missing > 0 => (format!("{} missing{and}", plural(self.missing as u64, "file")), true),
+            _ if self.on == Some(false) => (format!("Off{and}"), false),
             _ if self.needs_vise => ("Cannot load, because VISE is off or missing".into(), true),
             _ if self.m.hold => (format!("Kept at {tag}"), false),
             ("", "") => ("Your own file".into(), false),
@@ -149,12 +154,21 @@ enum Msg {
     /// What came of something that is not a job, and whether it went wrong.
     Note(String, bool),
     View(Box<View>),
-    Source(Src, Res<Vec<Item>>),
+    /// The lists as they were at the last look.
+    Before(HashMap<Src, Vec<Item>>),
+    /// What a site lists, and whether that is all of it.
+    Source(Src, Res<Vec<Item>>, bool),
+    /// A mod with what its own page adds.
+    Opened(Src, Box<Item>),
+    /// A browser fetched the file of this mod.
+    Brought(Box<Want>),
     Kinds(Vec<Kind>),
     /// Runners that were not listed before, and whether somebody asked for them.
     Found(Vec<Runner>, bool),
     /// A newer Mangrove than this one.
     Own(String),
+    /// Its page on GitHub is gone.
+    Gone,
     /// It is in place.
     Restart,
     Ready(Box<Ready>),
@@ -185,6 +199,87 @@ impl Worker {
     fn show(&self, c: &Core) {
         self.send(Msg::View(Box::new(view(c))));
     }
+    /// Asks these sites for what is new, each on a thread of its own, so that a slow one holds up nothing. What is known from
+    /// before comes first. `asked` when somebody pressed a button for it. `start` also looks up the runners. The answer gets
+    /// every list as it comes, and whether it is whole.
+    fn look(&self, which: Vec<Src>, asked: bool, first: bool, start: bool) -> Receiver<(Src, Vec<Item>, bool)> {
+        let (tx, rx) = channel();
+        let w = self.clone();
+        thread::spawn(move || {
+            if first {
+                let blocked = sources::blocked(&w.net, false);
+                let known = which.iter().map(|s| (*s, sources::before(*s, &w.net, &w.home, &blocked))).filter(|x| !x.1.is_empty());
+                w.send(Msg::Before(known.collect()));
+            }
+            let blocked = Arc::new(sources::blocked(&w.net, true));
+            for src in which {
+                let (w, tx, blocked) = (w.clone(), tx.clone(), blocked.clone());
+                thread::spawn(move || {
+                    let mut early = |v: Vec<Item>| {
+                        let _ = tx.send((src, v.clone(), false));
+                        w.send(Msg::Source(src, Ok(v), false));
+                    };
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sources::read(src, &w.net, &w.home, &blocked, asked, &mut early)));
+                    let r = r.unwrap_or_else(|_| Err("Something went wrong inside Mangrove while it read this site.".into()));
+                    if start
+                        && src == Src::Aviary
+                        && let Ok(k) = runner::kinds(&w.net)
+                    {
+                        w.send(Msg::Kinds(k));
+                    }
+                    let _ = tx.send((src, r.clone().unwrap_or_default(), true));
+                    w.send(Msg::Source(src, r, true));
+                });
+            }
+        });
+        rx
+    }
+    /// Reads the page of a mod whose list says too little about it.
+    fn open(&self, src: Src, m: Item) {
+        let w = self.clone();
+        thread::spawn(move || {
+            let page = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sources::own_page(src, &w.net, &m.page)));
+            if let Ok(Ok(Some(page))) = page
+                && let Some(m) = sources::opened(src, m, &page, &sources::blocked(&w.net, false))
+            {
+                w.send(Msg::Opened(src, Box::new(m)));
+            }
+        });
+    }
+    /// Waits until a browser has put the file of a mod into `dir`. `turn` counts up with every wait and ends the one before.
+    fn watch(&self, dir: PathBuf, mut want: Want, turn: Arc<AtomicUsize>) {
+        let (w, mine) = (self.clone(), turn.fetch_add(1, Relaxed) + 1);
+        let before = files(&dir);
+        thread::spawn(move || {
+            // The page may offer a newer file than when Mangrove last read it.
+            if let Some(h) = &mut want.from
+                && let Some(src) = Src::of(&h.page)
+                && let Ok(Ok(Some(p))) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sources::own_page(src, &w.net, &h.page)))
+                && !p.tag.is_empty()
+            {
+                *h = flow::page_of(&Item { from: vec![(src, h.page.clone(), p.tag)], held: p.held, ..Default::default() }, None);
+            }
+            let (end, mut last, mut other) = (Instant::now() + PATIENCE, HashMap::new(), HashSet::new());
+            while Instant::now() < end && turn.load(Relaxed) == mine {
+                thread::sleep(STEP);
+                let now = files(&dir);
+                // It is whole when it has not grown since the last look.
+                for (f, x) in now.iter().filter(|(f, x)| before.get(*f) != Some(*x) && last.get(*f) == Some(*x)) {
+                    if !other.insert((f.clone(), *x)) {
+                        continue;
+                    }
+                    let title = &want.item.name;
+                    if want.from.as_ref().is_none_or(|h| described(f, h, title)) {
+                        return w.send(Msg::Brought(Box::new(Want { local: Some(f.clone()), ..want })));
+                    }
+                    if want.from.as_ref().is_some_and(silent) {
+                        w.send(Msg::Note(format!("{} is new in your Downloads folder. If that is {title}, drop it on this window.", f.file_name().unwrap_or_default().to_string_lossy()), false));
+                    }
+                }
+                last = now;
+            }
+        });
+    }
     /// Downloads and checks without holding on to the folder, then installs or asks.
     fn install(&self, list: &[Item], w: Want) -> Res<String> {
         let st = self.core().st.clone();
@@ -211,8 +306,10 @@ impl Worker {
         let st = self.core().st.clone();
         let (tags, errors) = flow::check(&self.net, &st, list);
         // Without an answer there is nothing to offer, and the mods matter more here.
-        if let Ok(Some(tag)) = own::newest(&self.net) {
-            self.send(Msg::Own(tag));
+        match own::newest(&self.net) {
+            Ok(Some(tag)) => self.send(Msg::Own(tag)),
+            Err(e) if e == own::GONE => self.send(Msg::Gone),
+            _ => {}
         }
         let mut c = self.core();
         c.st.latest.extend(tags);
@@ -268,7 +365,12 @@ impl Worker {
             self.send(Msg::Busy(format!("Copying {}", m.name)));
             // VISE has an installer of its own, which also sets up the other runner.
             let r = if *fetch || id == VISE {
-                self.install(list, Want { item: item_of(list, id, m), quiet: true, ..Default::default() }).and_then(|_| self.core().like(id, m, core::on(from, m) != Some(false)))
+                let mut item = item_of(list, id, m);
+                // From where the one on the other runner came, whatever the list says now.
+                if !m.repo.is_empty() {
+                    (item.forge, item.repo) = (m.forge.clone(), m.repo.clone());
+                }
+                self.install(list, Want { item, quiet: true, ..Default::default() }).and_then(|_| self.core().like(id, m, core::on(from, m) != Some(false)))
             } else {
                 self.core().carry(id, m, from)
             };
@@ -298,16 +400,18 @@ impl Worker {
         let st = self.core().st.clone();
         let (mut said, mut failed) = (vec![], vec![]);
         for (id, m) in st.mods.iter().filter(|(id, m)| !m.hold && flow::has_update(&st, id).is_some()) {
-            if *id == flow::CAR_LOGOS {
+            let item = item_of(list, id, m);
+            if flow::by_hand(&item, m) {
                 if asked {
-                    said.push(format!("{} has its own installer, so update it from its panel.", m.name));
+                    let why = if *id == flow::CAR_LOGOS { "has its own installer" } else { "only comes from its page" };
+                    said.push(format!("{} {why}, so update it from its panel.", m.name));
                 }
                 continue;
             }
             if !asked && !(flow::by_itself(id, m) && flow::reviewed(&st, list, id)) {
                 continue;
             }
-            match self.install(list, Want { item: item_of(list, id, m), quiet: true, ..Default::default() }) {
+            match self.install(list, Want { item, quiet: true, ..Default::default() }) {
                 Ok(s) => said.push(s),
                 Err(e) => failed.push(format!("{}: {e}", m.name)),
             }
@@ -392,7 +496,48 @@ enum Page {
 enum Sort {
     Popular,
     Newest,
+    Updated,
     Name,
+}
+
+impl Sort {
+    const ALL: [Sort; 4] = [Sort::Popular, Sort::Newest, Sort::Updated, Sort::Name];
+    fn name(self) -> &'static str {
+        match self {
+            Sort::Popular => "Most popular",
+            Sort::Newest => "Newest",
+            Sort::Updated => "Just updated",
+            Sort::Name => "By name",
+        }
+    }
+}
+
+/// The files in a folder that can be mods, with what changes while one is written.
+fn files(dir: &Path) -> HashMap<PathBuf, (u64, Option<SystemTime>)> {
+    let mod_type = |e: &std::fs::DirEntry| TYPES.contains(&&*core::ext(&e.file_name().to_string_lossy()));
+    let one = |e: std::fs::DirEntry| e.metadata().ok().filter(|m| m.is_file() && m.len() > 0).map(|m| (e.path(), (m.len(), m.modified().ok())));
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter(mod_type).filter_map(one).collect()
+}
+
+/// The second download of "a.zip" is "a (1).zip". Other numbers in a name can be its version.
+fn first_name(n: &str) -> String {
+    let (n, x) = n.rsplit_once('.').unwrap_or((n, ""));
+    let again = n.strip_suffix(')').and_then(|n| n.rsplit_once('(')).filter(|x| !x.1.is_empty() && x.1.chars().all(|c| c.is_ascii_digit()));
+    format!("{}.{x}", again.map_or(n, |x| x.0).trim_end()).to_lowercase()
+}
+
+/// Whether a mod's page says nothing about its file.
+fn silent(h: &Held) -> bool {
+    h.file.name.is_empty() && h.file.sha.is_none()
+}
+
+/// Whether this is the file that a mod's page describes, by its name or its checksum. Where the page says neither, it has to
+/// be called like the mod.
+fn described(f: &Path, h: &Held, title: &str) -> bool {
+    let name = f.file_name().unwrap_or_default().to_string_lossy();
+    silent(h) && sources::named_like(&name, title)
+        || !h.file.name.is_empty() && first_name(&name) == first_name(&h.file.name)
+        || h.file.sha.as_ref().is_some_and(|s| core::hash(f).is_ok_and(|x| x.eq_ignore_ascii_case(s)))
 }
 
 pub struct App {
@@ -403,6 +548,29 @@ pub struct App {
     lists: HashMap<Src, Vec<Item>>,
     source_errors: HashMap<Src, String>,
     items: Arc<Vec<Item>>,
+    /// Where a mod is in `items`, by every id it goes by.
+    at: HashMap<String, usize>,
+    /// The sites that are being asked, and when somebody last asked.
+    reading: HashSet<Src>,
+    asked: Option<Instant>,
+    /// The ids and the sites before the last look, how many mods came since, and the ids of all that came since the start.
+    known: HashSet<String>,
+    had: HashSet<Src>,
+    fresh: usize,
+    came: HashSet<String>,
+    /// What somebody opened, with what its own page adds, and the pages that were asked for.
+    opened: HashMap<String, Item>,
+    pages: HashSet<String>,
+    /// The page of the last frame.
+    was: Page,
+    /// Somebody looks at cards further down or has the mouse on one, and whether more has come since.
+    scrolled: bool,
+    late: bool,
+    /// Where browsers put their files, and the number of the running wait for one.
+    downloads: PathBuf,
+    turn: Arc<AtomicUsize>,
+    /// Files that a browser fetched and that wait for their turn.
+    fetched: Vec<Want>,
     /// Positions in `items` that pass the filters.
     shown: Vec<usize>,
     counts: HashMap<String, usize>,
@@ -431,6 +599,8 @@ pub struct App {
     urgent: bool,
     /// The version Mangrove itself can be updated to.
     own: Option<String>,
+    /// Its page on GitHub is gone.
+    gone: bool,
     restart: bool,
     ready: Option<Box<Ready>>,
     ask: Option<(Box<Want>, bool, Vec<String>)>,
@@ -452,6 +622,8 @@ pub struct App {
     queue: Arc<(Mutex<Vec<String>>, Condvar)>,
     frame: u64,
     running: bool,
+    /// The window was in front the last time.
+    front: bool,
     looked: Instant,
     #[cfg(debug_assertions)]
     pub shot: Option<(String, PathBuf, u32)>,
@@ -488,6 +660,36 @@ fn start(exe: &Path) -> Res<()> {
         e => Err(format!("{}: {e}", exe.display())),
     }
 }
+/// Where browsers put their files, which the user can have moved.
+#[cfg(not(test))]
+fn downloads() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, user: isize, path: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(p: *mut u16);
+    }
+    let id = Guid(0x374D_E290, 0x123F, 0x4565, [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B]);
+    let mut p = std::ptr::null_mut();
+    // SAFETY: Windows writes the address of a text that ends with a zero, or none. It is read once and then given back.
+    unsafe {
+        let found = SHGetKnownFolderPath(&id, 0, 0, &mut p) == 0 && !p.is_null();
+        let n = if found { (0..).take_while(|i| *p.add(*i) != 0).count() } else { 0 };
+        let path = if found { std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, n)) } else { Default::default() };
+        CoTaskMemFree(p);
+        path.into()
+    }
+}
+/// Tests name a folder of their own.
+#[cfg(test)]
+fn downloads() -> PathBuf {
+    PathBuf::new()
+}
 /// Windows' own dialog for a folder, or for a file of these types.
 #[cfg(not(test))]
 fn choose(files: Option<(&str, &[&str])>) -> Option<PathBuf> {
@@ -505,9 +707,13 @@ mod ui_tests;
 /// Addresses come from public lists, so only web pages are opened. Explorer also takes orders such as
 /// `,/root,program.exe`, which must not hide in one.
 fn open_page(url: &str) {
-    let url = url.replace(',', "%2C");
+    let mut url = url.replace(',', "%2C");
+    // This site asks apps to say who sent the visitor.
+    if url.starts_with("https://gta6-mods.io/") {
+        url += "?utm_source=mangrove-mod-manager";
+    }
     if url.starts_with("https://") && url.chars().all(|c| c.is_ascii_graphic() && !"\"\\<>^`{|}".contains(c)) {
-        open(url);
+        open(&url);
     }
 }
 
@@ -594,14 +800,30 @@ impl App {
                 }
             });
         }
+        let page = if first.rows.is_empty() { Page::Browse } else { Page::Mods };
         let mut a = App {
-            page: if first.rows.is_empty() { Page::Browse } else { Page::Mods },
+            page,
             w,
             rx,
             view: first,
             lists: HashMap::new(),
             source_errors: HashMap::new(),
             items: Arc::default(),
+            at: HashMap::new(),
+            reading: HashSet::new(),
+            asked: None,
+            known: HashSet::new(),
+            had: HashSet::new(),
+            fresh: 0,
+            came: HashSet::new(),
+            opened: HashMap::new(),
+            pages: HashSet::new(),
+            was: page,
+            scrolled: false,
+            late: false,
+            downloads: downloads(),
+            turn: Arc::default(),
+            fetched: vec![],
             shown: vec![],
             counts: HashMap::new(),
             stale: true,
@@ -624,6 +846,7 @@ impl App {
             note: None,
             urgent: false,
             own: None,
+            gone: false,
             restart: false,
             ready: None,
             ask: None,
@@ -640,36 +863,100 @@ impl App {
             queue,
             frame: 0,
             running: false,
+            front: true,
             looked: Instant::now() - Duration::from_secs(60),
             #[cfg(debug_assertions)]
             shot: None,
         };
-        a.start();
+        a.check(false);
         a
     }
 
-    /// Reads the sources, looks for updates and installs them, unless the user wants to be asked.
-    fn start(&mut self) {
-        self.source_errors.clear();
-        self.job("Reading the mod lists", |w| {
-            let lists: HashMap<Src, Vec<Item>> = thread::scope(|s| {
-                let all = Src::ALL.map(|src| {
-                    s.spawn(move || {
-                        let r = sources::read(src, &w.net, &w.home);
-                        if src == Src::Aviary
-                            && let Ok(k) = runner::kinds(&w.net)
-                        {
-                            w.send(Msg::Kinds(k));
-                        }
-                        w.send(Msg::Source(src, r.clone()));
-                        Some((src, r.ok()?))
-                    })
-                });
-                all.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
-            });
-            let list = sources::merge(&lists);
-            w.look_and_update(&list, false)
+    /// Reads the sources, looks for updates and installs them, unless the user wants to be asked. `asked` when somebody
+    /// pressed the button for it.
+    fn check(&mut self, asked: bool) {
+        let what = if asked { "Looking for updates" } else { "Reading the mod lists" };
+        if !self.rested() {
+            let list = self.items.clone();
+            return self.job(what, move |w| w.look_and_update(&list, asked));
+        }
+        // After an error this is "Try again", which somebody pressed too.
+        let asks = asked || !self.source_errors.is_empty();
+        let (mut lists, rx, off) = (self.lists.clone(), self.look(Src::ALL.into(), asks), &self.view.st.off);
+        // The updates only wait for the sites that say something about the installed mods, and not for ever.
+        let files = self.view.rows.iter().filter_map(|r| self.item(&r.id)).flat_map(|i| i.held.iter().filter(|h| h.usable()).map(|h| &h.page));
+        let pages = self.view.rows.iter().map(|r| &r.m.page).chain(files).filter_map(|p| Src::of(p));
+        let mut open: HashSet<Src> = pages.chain([Src::Aviary, Src::PortWatch, Src::GitHub]).filter(|s| s.on(off)).collect();
+        self.job(what, move |w| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !open.is_empty()
+                && let Ok((src, list, whole)) = rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                if whole {
+                    open.remove(&src);
+                }
+                if !list.is_empty() {
+                    lists.insert(src, list);
+                }
+            }
+            w.look_and_update(&sources::merge(&lists), asked)
         });
+    }
+
+    /// Asks these sites for what is new, beside everything else. `asked` when somebody pressed a button for it.
+    fn look(&mut self, which: Vec<Src>, asked: bool) -> Receiver<(Src, Vec<Item>, bool)> {
+        let which: Vec<Src> = which.into_iter().filter(|s| s.on(&self.view.st.off) && !self.reading.contains(s)).collect();
+        self.reading.extend(&which);
+        self.asked = Some(Instant::now());
+        (self.known, self.had, self.fresh) = (self.at.keys().cloned().collect(), self.lists.keys().copied().collect(), 0);
+        self.w.look(which, asked, self.lists.is_empty(), self.kinds.is_empty())
+    }
+
+    /// First listed today or yesterday, or not here before Mangrove started.
+    fn is_new(&self, i: &Item) -> bool {
+        i.new(now()) || self.arrived(i)
+    }
+
+    fn arrived(&self, i: &Item) -> bool {
+        i.also.iter().any(|id| self.came.contains(id))
+    }
+
+    /// Whether the sites may be asked again. Nobody is asked more than once a minute.
+    fn rested(&self) -> bool {
+        self.reading.is_empty() && self.asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(FRESH))
+    }
+
+    /// Makes one list of all. Cards that somebody looks at further down stay where they are, and new ones come below them.
+    fn relist(&mut self) {
+        let old = std::mem::replace(&mut self.items, Arc::new(sources::merge(&self.lists)));
+        self.at = self.items.iter().enumerate().flat_map(|(n, i)| i.also.iter().map(move |id| (id.clone(), n))).collect();
+        // The mods of a site that was not read before are not new, only new here.
+        let new = |i: &&Item| !i.also.iter().any(|id| self.known.contains(id)) && i.from.iter().any(|f| self.had.contains(&f.0));
+        let new: Vec<String> = self.items.iter().filter(new).map(|i| i.id.clone()).collect();
+        self.fresh = new.len();
+        self.came.extend(new);
+        self.stale = true;
+        if self.page == Page::Browse && self.scrolled {
+            let mut order: Vec<usize> = self.shown.iter().filter_map(|n| self.at.get(&old.get(*n)?.id).copied()).collect();
+            self.filter();
+            let mut left: BTreeSet<usize> = self.shown.iter().copied().collect();
+            order.retain(|n| left.remove(n));
+            order.extend(self.shown.iter().filter(|n| left.contains(n)));
+            (self.shown, self.late) = (order, true);
+        }
+    }
+
+    /// Reads the page of the mod in the panel, when the lists say too little about it.
+    fn read_page(&mut self) {
+        let Some(i) = self.open.as_ref().and_then(|id| self.item(id)).filter(|i| !i.direct()) else { return };
+        let little = |f: &&(Src, String, String)| matches!(f.0, Src::Fr | Src::Liberty) && f.2.is_empty() && !self.pages.contains(&f.1);
+        let todo: Vec<(Src, String)> = i.from.iter().filter(little).map(|f| (f.0, f.1.clone())).collect();
+        for (src, page) in todo {
+            if let Some(m) = self.lists.get(&src).and_then(|l| l.iter().find(|m| m.page == page)) {
+                self.w.open(src, m.clone());
+            }
+            self.pages.insert(page);
+        }
     }
 
     /// One job at a time: they all work on the same folder.
@@ -688,6 +975,9 @@ impl App {
             }));
             // Stopping was the user's own wish, not a fault.
             let r = if w.net.stop.load(Relaxed) { r.or_else(Ok) } else { r };
+            // Every change ends here, so this keeps the staging folder in step with all of them.
+            let staged = w.core().stage(&|s| w.send(Msg::Busy(s)));
+            let r = r.and_then(|said| staged.map(|_| said));
             w.show(&w.core());
             w.send(Msg::Done(r));
         });
@@ -713,15 +1003,36 @@ impl App {
     }
 
     fn item(&self, id: &str) -> Option<&Item> {
-        self.items.iter().find(|i| i.id == id)
+        self.items.get(*self.at.get(id)?)
     }
 
-    /// The listed mod, or what we know about an installed one that no site lists.
+    /// Where an installed mod is, by any id that it goes by.
+    fn row_of(&self, id: &str) -> Option<usize> {
+        let rows = &self.view.rows;
+        rows.iter().position(|r| r.id == id).or_else(|| self.item(id).and_then(|i| rows.iter().position(|r| i.is(&r.id))))
+    }
+
+    /// The listed mod. An installed one comes under the id that it was installed with, whether a site lists it or not.
     fn item_of(&self, id: &str) -> Option<Item> {
-        self.item(id).cloned().or_else(|| Some(item_of(&[], id, &self.view.rows.iter().find(|r| r.id == id)?.m)))
+        let listed = self.item(id);
+        match self.row_of(id) {
+            Some(n) => Some(item_of(listed.map_or(&[], std::slice::from_ref), &self.view.rows[n].id, &self.view.rows[n].m)),
+            None => listed.cloned(),
+        }
+    }
+
+    /// Opens the page that has a mod's file, and waits for what the browser fetches there.
+    fn fetch(&mut self, item: Item) {
+        let from = flow::page_of(&item, self.view.st.mods.get(&item.id));
+        let page = from.page.clone();
+        if self.downloads.is_dir() {
+            self.w.watch(self.downloads.clone(), Want { item, from: Some(from), ..Default::default() }, self.turn.clone());
+        }
+        open_page(&page);
     }
 
     fn receive(&mut self, ctx: &Context) {
+        let mut changed = false;
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Busy(s) => self.busy = Some(s),
@@ -741,13 +1052,45 @@ impl App {
                     }
                 }
                 Msg::Note(s, bad) => self.tell(s, bad),
-                Msg::Source(src, r) => {
+                Msg::Before(all) => {
+                    for (src, v) in all {
+                        self.lists.entry(src).or_insert(v);
+                    }
+                    self.relist();
+                    (self.known, self.had) = (self.at.keys().cloned().collect(), self.lists.keys().copied().collect());
+                }
+                Msg::Source(src, r, whole) => {
+                    if whole {
+                        self.reading.remove(&src);
+                        self.source_errors.remove(&src);
+                    }
                     match r {
-                        Ok(v) => drop(self.lists.insert(src, v)),
+                        _ if !src.on(&self.view.st.off) => {}
+                        Ok(mut v) => {
+                            for m in &mut v {
+                                // What its page said holds until the site changes it.
+                                if let Some(o) = self.opened.get(&m.id).filter(|o| o.updated == m.updated) {
+                                    *m = o.clone();
+                                }
+                            }
+                            if self.lists.get(&src) != Some(&v) {
+                                self.lists.insert(src, v);
+                                changed = true;
+                            }
+                        }
                         Err(e) => drop(self.source_errors.insert(src, e)),
                     }
-                    self.items = Arc::new(sources::merge(&self.lists));
-                    self.stale = true;
+                }
+                Msg::Opened(src, m) => {
+                    if let Some(o) = self.lists.get_mut(&src).and_then(|l| l.iter_mut().find(|o| o.id == m.id)) {
+                        *o = (*m).clone();
+                        changed = true;
+                    }
+                    self.opened.insert(m.id.clone(), *m);
+                }
+                Msg::Brought(w) => {
+                    self.fetched.push(*w);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
                 }
                 Msg::Kinds(k) => {
                     self.kinds = k;
@@ -777,7 +1120,8 @@ impl App {
                         }
                     }
                 }
-                Msg::Own(tag) => self.own = Some(tag),
+                Msg::Own(tag) => (self.own, self.gone) = (Some(tag), false),
+                Msg::Gone => self.gone = true,
                 Msg::Restart => self.restart = true,
                 Msg::Ready(r) => self.ready = Some(r),
                 Msg::Ask(w, folder, options) => self.ask = Some((w, folder, options)),
@@ -787,6 +1131,9 @@ impl App {
                 }
                 Msg::Skipped(url) => drop(self.thumbs.remove(&url)),
             }
+        }
+        if changed {
+            self.relist();
         }
         // A screenful is about 20 pictures. The rest is on disk.
         if self.thumbs.len() > 160 {
@@ -846,7 +1193,8 @@ impl App {
         let title = |n: &usize| it[*n].name.to_lowercase();
         match self.sort {
             Sort::Popular => out.sort_by_cached_key(|n| (std::cmp::Reverse(score(&it[*n])), title(n))),
-            Sort::Newest => out.sort_by(|a, b| it[*b].updated.cmp(&it[*a].updated)),
+            Sort::Newest => out.sort_by_cached_key(|n| std::cmp::Reverse((self.arrived(&it[*n]), it[*n].listed().to_string()))),
+            Sort::Updated => out.sort_by(|a, b| it[*b].updated.cmp(&it[*a].updated)),
             Sort::Name => out.sort_by_cached_key(title),
         }
         self.shown = out;
@@ -865,15 +1213,17 @@ impl App {
 
         let mut y = at.bottom() + 14.0;
         let edge = |y: f32| full.right() - SLANT * (y - full.top()) / full.height();
-        look::shade(ui.painter(), full.left(), y, y + 4.0 * 41.0, edge);
+        look::shade(ui.painter(), full.left(), y, y + 5.0 * 41.0, edge);
         let waiting = self.view.rows.iter().filter(|r| r.update.is_some() && !r.m.hold).count();
-        let many = self.view.rows.iter().any(|r| r.update.is_some() && !r.m.hold && r.id != flow::CAR_LOGOS);
-        for (n, (page, name)) in [(Page::Mods, "My mods"), (Page::Browse, "Browse"), (Page::History, "Undo and saves"), (Page::Settings, "Settings")].into_iter().enumerate() {
+        let many = self.view.rows.iter().any(|r| r.waiting().is_some() && self.item_of(&r.id).is_some_and(|i| !flow::by_hand(&i, &r.m)));
+        let mods = self.view.st.runner.mods.clone();
+        let rows = [(Some(Page::Mods), "My mods", 0), (Some(Page::Browse), "Browse", 1), (Some(Page::History), "Undo and saves", 2), (Some(Page::Settings), "Settings", 3), (None, "Mods folder", 4)];
+        for (page, name, n) in rows.into_iter().filter(|r| r.0.is_some() || self.view.found && !mods.as_os_str().is_empty()) {
             let rect = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), 40.0));
             y += 41.0;
-            let on = self.page == page;
+            let on = page == Some(self.page);
             let r = ui.interact(rect, ui.scope_id().with(name), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            r.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, name));
+            r.widget_info(|| if page.is_some() { WidgetInfo::selected(Role::Tab, true, on, name) } else { WidgetInfo::labeled(Role::Button, true, name) });
             if on || r.hovered() || r.has_focus() {
                 let q = vec![rect.left_top(), pos2(edge(rect.top()), rect.top()), pos2(edge(rect.bottom()), rect.bottom()), rect.left_bottom()];
                 ui.painter().add(egui::Shape::convex_polygon(q, Color32::from_white_alpha(if on { 44 } else { 20 }), Stroke::NONE));
@@ -885,13 +1235,19 @@ impl App {
                 look::icon(ui.painter(), mid + vec2(0.0, off), n, color);
                 ui.painter().text(mid + vec2(24.0, off), egui::Align2::LEFT_CENTER, name, font.clone(), color);
             }
-            if page == Page::Mods && waiting > 0 {
+            if page == Some(Page::Mods) && waiting > 0 {
                 let dot = pos2(full.right() - 40.0, rect.center().y);
                 ui.painter().circle_filled(dot, 11.0, p.pill);
                 ui.painter().text(dot, egui::Align2::CENTER_CENTER, waiting, bold(12.5), PLUM);
             }
             if r.clicked() {
-                self.page = page;
+                match page {
+                    Some(page) => self.page = page,
+                    None => {
+                        let _ = std::fs::create_dir_all(&mods);
+                        open(&mods);
+                    }
+                }
             }
         }
 
@@ -1054,8 +1410,8 @@ impl App {
                     ui.label(if roomy { "All mods" } else { "All" });
                     ui.add_space(if roomy { 6.0 } else { 0.0 });
                 }
-                if act(ui, Glyph::Plus, "Add a file", roomy, self.busy.is_none(), p).on_hover_text("A .zip, .dll, .asi or .luau file. You can also drop it on this window.").clicked()
-                    && let Some(f) = choose(Some(("Mods", &["zip", "dll", "asi", "luau", "lua"])))
+                if act(ui, Glyph::Plus, "Add a file", roomy, self.busy.is_none(), p).on_hover_text("A .zip, .7z, .rar, .dll, .asi or .luau file. You can also drop it on this window.").clicked()
+                    && let Some(f) = choose(Some(("Mods", &TYPES)))
                 {
                     self.bring(f);
                 }
@@ -1067,8 +1423,7 @@ impl App {
                     }
                 }
                 if act(ui, Glyph::Refresh, "Check for updates", roomy, self.busy.is_none(), p).clicked() {
-                    let list = self.items.clone();
-                    self.job("Looking for updates", move |w| w.look_and_update(&list, true));
+                    self.check(true);
                 }
             });
         });
@@ -1078,6 +1433,18 @@ impl App {
                 ui.label(format!("{} has its own mods folder switched off, so nothing in it loads.", self.view.st.runner.kind.name));
                 if ui.add_enabled(self.busy.is_none() && !self.running, egui::Button::new("Switch it on")).clicked() {
                     self.change("Switching", |c| c.resume().map(|_| "The mods folder is on again.".into()));
+                }
+            });
+            ui.add_space(8.0);
+        }
+        let lost = self.view.rows.iter().filter(|r| r.missing > 0).count();
+        if lost > 0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{} lost files. An update of your runner can do that.", plural(lost as u64, "mod")));
+                let r = button(ui, "Fix all", p.pill, p, self.busy.is_none() && !self.running);
+                if r.on_hover_text("Puts them back from Mangrove's staging folder. What is not in there is downloaded again, in the version you had.").clicked() {
+                    let list = self.items.clone();
+                    self.job("Fixing mods", move |w| flow::repair(&w.net, &w.home, &w.core, &list, &|s| w.send(Msg::Busy(s))));
                 }
             });
             ui.add_space(8.0);
@@ -1266,8 +1633,8 @@ impl App {
 
     /// The button for a waiting update.
     fn renew(&mut self, ui: &mut Ui, r: &Row, short: bool, p: Pal) {
-        let Some(tag) = r.waiting() else { return };
-        let by_hand = r.id == flow::CAR_LOGOS;
+        let Some((tag, item)) = r.waiting().zip(self.item_of(&r.id)) else { return };
+        let by_hand = flow::by_hand(&item, &r.m);
         let text = match (by_hand, short) {
             (true, true) => "Get".into(),
             (true, false) => format!("Get {tag}"),
@@ -1277,13 +1644,23 @@ impl App {
         if !button(ui, &text, p.pill, p, self.busy.is_none() && !self.running).on_hover_text(format!("{} is out", tag)).clicked() {
             return;
         }
-        match self.item_of(&r.id) {
-            Some(i) if by_hand => {
-                open_page(&format!("https://github.com/{}/releases/latest", i.repo));
-                self.note = Some(("This one builds its files with its own installer. Run that, then check for updates again.".into(), false));
-            }
-            Some(item) => self.get(Want { item, ..Default::default() }),
-            None => {}
+        if r.id == flow::CAR_LOGOS {
+            open_page(&format!("https://github.com/{}/releases/latest", item.repo));
+            self.note = Some(("This one builds its files with its own installer. Run that, then check for updates again.".into(), false));
+        } else if by_hand {
+            self.note = Some((format!("{} opens in your browser. {}", item.name, self.by_browser()), false));
+            self.fetch(item);
+        } else {
+            self.get(Want { item, ..Default::default() });
+        }
+    }
+
+    /// What happens with a file that only a browser may fetch.
+    fn by_browser(&self) -> &'static str {
+        if self.downloads.is_dir() {
+            "Download it there. Mangrove finds the file in your Downloads folder and asks before it installs anything. You can also drop it on this window."
+        } else {
+            "Download it there, then drop the file on this window."
         }
     }
 
@@ -1339,33 +1716,25 @@ impl App {
                 s.request_focus();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let more = act(ui, Glyph::Out, "More sites", roomy, true, p);
-                egui::Popup::menu(&more).show(|ui| {
-                    ui.set_max_width(240.0);
-                    // A menu stretches its lines to the full width, which tears a sentence apart.
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| ui.label(RichText::new("These do not let programs read their lists, so they open in your browser.").small().color(p.soft)));
-                    for (name, url) in ELSEWHERE {
-                        if ui.button(name).clicked() {
-                            ui.close();
-                            open_page(url);
-                        }
-                    }
-                });
+                let tip = if self.reading.is_empty() { "Looks for new mods. Mangrove also does that each time you open this page, at most once a minute, and at GTA6-Mods.io once an hour." } else { "Mangrove is looking for new mods right now." };
+                if act(ui, Glyph::Refresh, "Refresh", roomy, self.rested(), p).on_hover_text(tip).clicked() {
+                    self.look(Src::ALL.into(), true);
+                }
             });
         });
         ui.add_space(2.0);
         // Taken before the filter row, which may ask for more room than there is.
         let wide = ui.available_width() - 14.0;
         ui.horizontal_wrapped(|ui| {
-            look::pick(ui, "Order", 126.0, match self.sort { Sort::Popular => "Most popular", Sort::Newest => "Newest", Sort::Name => "By name" }, |ui| {
-                for (sort, name) in [(Sort::Popular, "Most popular"), (Sort::Newest, "Newest"), (Sort::Name, "By name")] {
-                    if choice(ui, self.sort == sort, name).clicked() {
+            look::pick(ui, "Order", 126.0, self.sort.name(), |ui| {
+                for sort in Sort::ALL {
+                    if choice(ui, self.sort == sort, sort.name()).clicked() {
                         self.sort = sort;
                     }
                 }
             });
             look::pick(ui, "Where the mods are listed", 126.0, self.only.map_or("All sites", |s| s.name()), |ui| {
-                for s in std::iter::once(None).chain(Src::ALL.map(Some)) {
+                for s in std::iter::once(None).chain(Src::ALL.into_iter().filter(|s| s.on(&self.view.st.off)).map(Some)) {
                     if choice(ui, self.only == s, s.map_or("All sites", |s| s.name())).clicked() {
                         self.only = s;
                     }
@@ -1403,10 +1772,12 @@ impl App {
             self.filter();
         }
         if !self.source_errors.is_empty() {
-            let who: Vec<_> = Src::ALL.into_iter().filter(|s| self.source_errors.contains_key(s)).map(|s| s.name().to_string()).collect();
+            let failed: Vec<Src> = Src::ALL.into_iter().filter(|s| self.source_errors.contains_key(s)).collect();
+            let who: Vec<_> = failed.iter().map(|s| s.name().to_string()).collect();
             ui.horizontal(|ui| {
-                if ui.add_enabled(self.busy.is_none(), egui::Button::new("Try again")).clicked() {
-                    self.start();
+                if ui.add_enabled(self.busy.is_none() && self.reading.is_empty(), egui::Button::new("Try again")).clicked() {
+                    // Without aVIary's list the start did not get far.
+                    if failed.contains(&Src::Aviary) { self.check(false) } else { drop(self.look(failed, true)) }
                 }
                 ui.label(RichText::new(format!("No answer from {}.", flow::some(&who))).color(p.warn)).on_hover_text("Settings shows what each site said.");
             });
@@ -1415,7 +1786,7 @@ impl App {
         if self.shown.is_empty() {
             ui.add_space(30.0);
             ui.label(match self.items.is_empty() {
-                true if self.busy.is_some() => "Reading the mod lists.",
+                true if !self.reading.is_empty() => "Reading the mod lists.",
                 true => "The mod lists could not be read. Check your internet connection, then try again.",
                 false => "No mod matches. Try fewer words, or another kind above.",
             });
@@ -1427,7 +1798,7 @@ impl App {
         let h = w * 9.0 / 16.0 + 82.0;
         ui.spacing_mut().item_spacing = vec2(gap, gap);
         let key = (self.kind, self.sort as u8, self.only, self.reviewed, self.direct, self.works, self.search.clone());
-        ScrollArea::vertical().id_salt(key).auto_shrink(false).show_rows(ui, h, self.shown.len().div_ceil(cols), |ui, rows| {
+        let out = ScrollArea::vertical().id_salt(key).auto_shrink(false).show_rows(ui, h, self.shown.len().div_ceil(cols), |ui, rows| {
             for row in rows {
                 ui.horizontal(|ui| {
                     for n in row * cols..((row + 1) * cols).min(self.shown.len()) {
@@ -1437,13 +1808,19 @@ impl App {
                 });
             }
         });
+        self.scrolled = out.state.clamped_offset().y > 1.0 || ui.rect_contains_pointer(out.inner_rect);
+        // Back at the top, and with the mouse elsewhere, what came meanwhile takes its place.
+        if self.late && !self.scrolled {
+            (self.stale, self.late) = (true, false);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// A mod in the catalogue: a slanted picture, name, one line, and where it is from.
     fn card(&mut self, ui: &mut Ui, i: &Item, size: egui::Vec2, p: Pal) {
         let (rect, r) = ui.allocate_exact_size(size, Sense::click());
         r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}, {}", i.name, i.kind)));
-        let picked = self.open.as_ref() == Some(&i.id);
+        let picked = self.open.as_ref().is_some_and(|id| i.is(id));
         let mut q = look::quad(Rect::from_min_size(rect.min, vec2(size.x, size.x * 9.0 / 16.0)));
         q[2].y -= 9.0;
         let sum = i.id.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b.into())) as usize;
@@ -1455,10 +1832,14 @@ impl App {
         }
         let edge = if picked { Stroke::new(3.5, if p.day { p.hot } else { Color32::WHITE }) } else if r.hovered() || r.has_focus() { Stroke::new(3.0, p.hot) } else { Stroke::new(1.5, p.wall) };
         look::outline(ui.painter(), q, edge);
-        if self.view.rows.iter().any(|x| x.id == i.id) {
-            look::tag(ui.painter(), q[0] + vec2(9.0, 9.0), "Installed", p.aqua);
+        let mut at = q[0] + vec2(9.0, 9.0);
+        if self.view.rows.iter().any(|x| i.is(&x.id)) {
+            at = look::tag(ui.painter(), at, "Installed", p.aqua);
         } else if i.card.is_some() {
-            look::tag(ui.painter(), q[0] + vec2(9.0, 9.0), "Reviewed", p.pill);
+            at = look::tag(ui.painter(), at, "Reviewed", p.pill);
+        }
+        if self.is_new(i) {
+            look::tag(ui.painter(), at, "New", Color32::WHITE);
         }
         let (left, wide) = (rect.left() + 2.0, size.x - 4.0);
         let name = look::line(ui.painter(), &i.name, bold(15.5), p.ink, wide);
@@ -1550,7 +1931,14 @@ impl App {
     fn hint(&self) -> String {
         match self.page {
             Page::Mods => "Drop a mod's file on this window to add it.".into(),
-            Page::Browse => format!("{} of {} from {}.", self.shown.len(), plural(self.items.len() as u64, "mod"), plural(self.lists.len() as u64, "site")),
+            Page::Browse => {
+                let look = match self.asked {
+                    _ if !self.reading.is_empty() => " Looking for new ones.".into(),
+                    Some(t) => format!(" Checked {}{}.", ago(now().saturating_sub(t.elapsed().as_secs())), if self.fresh > 0 { format!(", {} new", self.fresh) } else { String::new() }),
+                    None => String::new(),
+                };
+                format!("{} of {} from {}.{look}", self.shown.len(), plural(self.items.len() as u64, "mod"), plural(self.lists.len() as u64, "site"))
+            }
             Page::History => "Saves are never changed without a copy of the ones you have.".into(),
             Page::Settings => "Changes are saved as you make them.".into(),
         }
@@ -1599,13 +1987,20 @@ impl App {
                     ui.label(RichText::new(format!("{size}At your own risk: look at its stars and its page first. You see what it adds before anything is copied.")).small().color(p.soft));
                 }
                 None => {
-                    let to = i.from.first().map_or(i.page.clone(), |f| f.1.clone());
                     if button(ui, "Open its page", p.pill, p, true).clicked() {
-                        open_page(&to);
+                        self.fetch(i.clone());
                     }
-                    ui.label(RichText::new("Download it there, then drop the file on this window.").small().color(p.soft));
+                    ui.label(RichText::new(self.by_browser()).small().color(p.soft));
                 }
                 Some(n) => self.installed(ui, n, &i, free, p),
+            }
+            // What the site found that hands out the file.
+            if i.card.is_none()
+                && !i.home()
+                && let Some(h) = flow::held(&i, None).or(i.held.first()).filter(|h| h.scan.is_some())
+            {
+                let ((found, bad), site) = (h.scanned(), Src::of(&h.page).map_or("Its page", Src::name));
+                mark(ui, if bad { Glyph::Warn } else { Glyph::Check }, if bad { p.warn } else { p.hot }, RichText::new(format!("{site} says: {found}.")).size(13.0));
             }
             if self.view.found {
                 let name = &self.view.st.runner.kind.name;
@@ -1633,25 +2028,23 @@ impl App {
                     mark(ui, Glyph::Warn, p.warn, RichText::new(format!("{} uses {} too.", r.m.name, both.join(" and "))).size(13.0));
                 }
             }
-            if let Some(c) = &i.card {
-                if !c.needs.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Needs:");
-                        for n in &c.needs {
-                            let it = self.items.iter().find(|i| i.card.as_ref().is_some_and(|c| c.id == *n));
-                            match it.map(|i| (i.id.clone(), i.name.clone())) {
-                                // On My mods only the installed ones have a place, so this goes to Browse.
-                                Some((id, name)) => {
-                                    if ui.link(name).clicked() {
-                                        self.pick = Some(id);
-                                        self.page = Page::Browse;
-                                    }
+            let needs: Vec<_> = flow::needs(&i, &self.items).into_iter().map(|(name, i)| (name, i.map(|i| i.id.clone()))).collect();
+            if !needs.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Needs:");
+                    for (name, id) in needs {
+                        match id {
+                            // On My mods only the installed ones have a place, so this goes to Browse.
+                            Some(id) => {
+                                if ui.link(name).clicked() {
+                                    self.pick = Some(id);
+                                    self.page = Page::Browse;
                                 }
-                                None => drop(ui.label(n)),
                             }
+                            None => drop(ui.label(name)),
                         }
-                    });
-                }
+                    }
+                });
             }
             let source = !i.repo.is_empty() && !i.from.iter().any(|f| f.0 == Src::GitHub);
             if !i.from.is_empty() || source {
@@ -1660,8 +2053,8 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(14.0, 3.0);
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    for (s, url) in &i.from {
-                        if ui.link(s.name()).clicked() {
+                    for (s, url, tag) in &i.from {
+                        if ui.link(format!("{} {tag}", s.name()).trim()).clicked() {
                             open_page(url);
                         }
                     }
@@ -1677,13 +2070,13 @@ impl App {
     fn installed(&mut self, ui: &mut Ui, n: usize, i: &Item, free: bool, p: Pal) {
         let r = &self.view.rows[n];
         // Reinstalling fetches the newest version, so say so when that is another one.
-        let newer = r.update.clone();
+        let (newer, fetch) = (r.update.clone(), !flow::by_hand(i, &r.m));
         let (id, own, files) = (r.id.clone(), r.m.own_installer && r.id != VISE, r.m.files.len());
         let mut hold = r.m.hold;
         let can = free && !self.running;
         let count = plural(files as u64, "file");
         ui.label(if r.m.tag.is_empty() { format!("Installed: {count} of your own.") } else { format!("Installed: {} with {count}.", r.m.tag) });
-        let source = !r.m.repo.is_empty() || i.card.is_some();
+        let source = i.direct() || Src::of(&r.m.page).is_some();
         if source && ui.add_enabled_ui(free, |ui| setting(ui, &mut hold, "Keep this version, skip its updates", p)).inner {
             let id = id.clone();
             self.change("Saving", move |c| {
@@ -1693,11 +2086,16 @@ impl App {
                 c.save().map(|_| String::new())
             });
         }
-        let fetch = i.direct() && id != flow::CAR_LOGOS;
         if let Some(t) = newer.as_ref().filter(|_| fetch)
             && button(ui, &format!("Update to {t}"), p.pill, p, can).clicked()
         {
             self.get(Want { item: i.clone(), ..Default::default() });
+        }
+        if let Some(t) = newer.as_ref().filter(|_| !fetch && id != flow::CAR_LOGOS) {
+            if button(ui, &format!("Get {t} from its page"), p.pill, p, can).clicked() {
+                self.fetch(i.clone());
+            }
+            ui.label(RichText::new(self.by_browser()).small().color(p.soft));
         }
         ui.horizontal_wrapped(|ui| {
             // All three fit in the narrow panel of a small window.
@@ -1911,6 +2309,20 @@ impl App {
                         open_page(&format!("{}/releases", own::PAGE));
                     }
                 });
+                if self.gone {
+                    ui.label(RichText::new("Mangrove's page on GitHub is gone. New versions can be on its other page.").color(p.warn));
+                    if ui.link("Open its other page").on_hover_text(own::SPARE).clicked() {
+                        open_page(own::SPARE);
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(RichText::new("Thanks to ").small().color(p.soft));
+                    if ui.link(RichText::new("@celguar").small()).on_hover_text("Opens his version of Mangrove in your browser").clicked() {
+                        open_page("https://git.gtahub.st/celg/Mangrove-Manager");
+                    }
+                    ui.label(RichText::new(", who shared his version and helped to improve this one.").small().color(p.soft));
+                });
             });
             section(&mut b, "Downloads and display", p, |ui| {
                 let mut auto = !st.ask_before_updates;
@@ -1931,25 +2343,52 @@ impl App {
                 self.view.st = st.clone();
                 self.unsaved = Some(st);
             }
+            let mut flip = None;
             section(&mut b, "Where the mods come from", p, |ui| {
                 for s in Src::ALL {
                     ui.horizontal(|ui| {
-                        ui.label(s.name());
+                        let mut on = s.on(&self.view.st.off);
+                        if s == Src::Aviary {
+                            switch(ui, Some(true), false, s.name(), p).on_hover_text("Always on, because it brings the reviews and the list of blocked mods");
+                            ui.label(s.name());
+                        } else if setting(ui, &mut on, s.name(), p) {
+                            flip = Some((s, on));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| match (self.lists.get(&s), self.source_errors.get(&s)) {
+                            _ if !on => drop(ui.label(RichText::new("off").color(p.soft))),
                             (_, Some(e)) => drop(ui.add(Label::new(RichText::new(format!("no answer ({e})")).color(p.warn)).truncate())),
                             (Some(l), _) => drop(ui.label(plural(l.len() as u64, "mod"))),
                             _ => drop(ui.label(RichText::new("not read yet").color(p.soft))),
                         });
                     });
                 }
-                ui.label(RichText::new(format!("{} different mods. The lists belong to their sites, and downloads come from each author's own releases.", self.items.len())).small().color(p.soft));
+                ui.label(RichText::new(format!("{} different mods. The lists belong to their sites. Downloads come from each author's own releases, or from the site's own server.", self.items.len())).small().color(p.soft));
+                if ui.link("Look around on GTA HUB").on_hover_text("Opens in your browser").clicked() {
+                    open_page("https://git.gtahub.st/explore/repos");
+                }
             });
+            if let Some((s, on)) = flip {
+                self.view.st.off.retain(|o| o != s.name());
+                if on {
+                    drop(self.look(vec![s], false));
+                } else {
+                    self.view.st.off.push(s.name().into());
+                    self.lists.remove(&s);
+                    self.source_errors.remove(&s);
+                    self.only = self.only.filter(|o| *o != s);
+                    self.relist();
+                }
+                self.unsaved = Some(self.view.st.clone());
+            }
             ui.allocate_rect(a.min_rect().union(b.min_rect()), Sense::hover());
         });
     }
 
     fn dialogs(&mut self, ctx: &Context, p: Pal) {
-        if let Some(r) = self.ready.take() {
+        // The job behind these two still tidies up for a moment. A click on Install before its end would be lost.
+        if self.busy.is_none()
+            && let Some(r) = self.ready.take()
+        {
             let mut answer = None;
             let m = Modal::new(egui::Id::unique("ready")).show(ctx, |ui| {
                 ui.set_width(460.0);
@@ -1966,15 +2405,26 @@ impl App {
                         });
                     });
                 }
+                if !r.news.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("What is new").font(bold(14.5)));
+                    ScrollArea::vertical().id_salt("news").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| ui.label(&r.news));
+                }
                 ui.add_space(6.0);
                 for n in &r.notes {
                     mark(ui, Glyph::Check, p.hot, RichText::new(n).color(p.soft));
+                }
+                if !r.origin.is_empty() {
+                    mark(ui, Glyph::Dash, p.soft, RichText::new(&r.origin).color(p.soft));
                 }
                 for w in &r.warnings {
                     mark(ui, Glyph::Warn, p.warn, RichText::new(w).font(bold(14.0)).color(p.warn));
                 }
                 let stars = self.item(&r.id).map(|i| i.stars).filter(|n| *n > 0);
-                mark(ui, Glyph::Warn, p.warn, RichText::new(flow::risk(self.view.st.scan, stars)).font(bold(14.0)).color(p.warn));
+                mark(ui, Glyph::Warn, p.warn, RichText::new(flow::risk(r.scanned, stars)).font(bold(14.0)).color(p.warn));
+                if ui.link("Look it up on VirusTotal").on_hover_text("VirusTotal shows what about 70 virus scanners say about a file. Opens your browser with the file's checksum. Nothing is uploaded.").clicked() {
+                    open_page(&format!("https://www.virustotal.com/gui/file/{}", r.sha));
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if button(ui, "Install", p.pill, p, !self.running).clicked() {
@@ -1998,7 +2448,9 @@ impl App {
                 _ => self.ready = Some(r),
             }
         }
-        if let Some((mut w, folder, options)) = self.ask.take() {
+        if self.busy.is_none()
+            && let Some((mut w, folder, options)) = self.ask.take()
+        {
             let mut choice = None;
             let m = Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
                 ui.set_width(460.0);
@@ -2164,14 +2616,31 @@ impl App {
         }
     }
 
+    /// The mod that a file belongs to: the only one whose file has this very name, else the only one whose file has the same
+    /// name with another version. An installed mod counts first, and any other one has to be called like the file then.
+    fn whose(&self, name: &str) -> Option<String> {
+        let mine: Vec<(&str, &str)> = self.view.rows.iter().map(|r| (&*r.id, &*r.m.asset)).collect();
+        let files = |i: &'_ Item| -> Vec<String> { i.card.as_ref().and_then(|c| c.url.rsplit('/').next()).into_iter().chain(i.held.iter().map(|h| &*h.file.name)).map(crate::net::unescape).collect() };
+        let theirs: Vec<(&Item, String)> = self.items.iter().flat_map(|i| files(i).into_iter().map(move |f| (i, f))).collect();
+        let only = |ids: Vec<&str>| ids.first().filter(|a| ids.iter().all(|b| b == *a)).map(|id| id.to_string());
+        let same = |f: &str| !f.is_empty() && first_name(f) == first_name(name);
+        // "v1.2.zip" says nothing about the mod.
+        let telling = name.rsplit_once('.').map_or(name, |x| x.0).chars().filter(|c| c.is_alphabetic() && !"vV".contains(*c)).count() >= 4;
+        let near = |f: &str| telling && !f.is_empty() && same_file(f, name);
+        only(mine.iter().filter(|x| same(x.1)).map(|x| x.0).collect())
+            .or_else(|| only(theirs.iter().filter(|x| same(&x.1)).map(|x| &*x.0.id).collect()))
+            .or_else(|| only(mine.iter().filter(|x| near(x.1)).map(|x| x.0).collect()))
+            .or_else(|| only(theirs.iter().filter(|x| near(&x.1) && sources::named_like(name, &x.0.name)).map(|x| &*x.0.id).collect()))
+    }
+
     /// A file from the user. When it is a new version of something known, it goes there.
     fn bring(&mut self, f: PathBuf) {
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let known = self.view.rows.iter().find(|r| !r.m.asset.is_empty() && same_file(&r.m.asset, &name)).map(|r| r.id.clone());
-        let listed = || self.items.iter().find(|i| i.card.as_ref().is_some_and(|c| c.url.rsplit('/').next().is_some_and(|u| same_file(u, &name)))).map(|i| i.id.clone());
         let stem = name.rsplit_once('.').map_or(name.clone(), |x| x.0.into());
-        let item = known.or_else(listed).and_then(|id| self.item_of(&id)).unwrap_or(Item { id: format!("local:{}", stem.to_lowercase()), name: stem, ..Default::default() });
-        self.get(Want { item, local: Some(f), ..Default::default() });
+        let item = self.whose(&name).and_then(|id| self.item_of(&id)).unwrap_or(Item { id: format!("local:{}", stem.to_lowercase()), name: stem, ..Default::default() });
+        // The page of a mod without a repository may say what the file must be.
+        let from = item.held.iter().find(|h| item.card.is_none() && !item.home() && !silent(h) && described(&f, h, &item.name)).cloned();
+        self.get(Want { item, local: Some(f), from, ..Default::default() });
     }
 }
 
@@ -2217,6 +2686,23 @@ impl eframe::App for App {
             }
         }
         self.keep_settings();
+        // Somebody comes back, perhaps from the game, where mods save their settings.
+        let front = ctx.input(|i| i.focused);
+        let back = !std::mem::replace(&mut self.front, front) && front;
+        if back && self.busy.is_none() {
+            let w = self.w.clone();
+            thread::spawn(move || w.core().stage(&|_| ()));
+        }
+        // Every visit to Browse looks for new mods, and so does coming back to it.
+        let came = std::mem::replace(&mut self.was, self.page) != self.page;
+        if self.page == Page::Browse && (came || back) {
+            if came {
+                (self.stale, self.scrolled) = (true, false);
+            }
+            if self.rested() {
+                self.look(Src::ALL.into(), false);
+            }
+        }
         if self.restart && self.busy.is_none() && self.unsaved.is_none() {
             own::RESTART.store(true, Relaxed);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2228,6 +2714,9 @@ impl eframe::App for App {
         if !self.brought.is_empty() && self.busy.is_none() && self.ready.is_none() && self.ask.is_none() {
             let f = self.brought.remove(0);
             self.bring(f);
+        } else if !self.fetched.is_empty() && self.busy.is_none() && self.ready.is_none() && self.ask.is_none() {
+            let w = self.fetched.remove(0);
+            self.get(w);
         }
         let free = self.busy.is_none() && self.unsaved.is_none() && self.ready.is_none() && self.ask.is_none() && self.restore.is_none() && self.carry.is_none() && self.trip.is_none();
         if free
@@ -2254,6 +2743,7 @@ impl eframe::App for App {
             self.pick = self.chosen();
         }
         self.open = self.chosen();
+        self.read_page();
         if matches!(self.page, Page::Mods | Page::Browse) {
             let f = Frame::new().fill(p.raised).inner_margin(Margin::same(20));
             Panel::right("detail").exact_size(side).resizable(false).show_separator_line(false).frame(f).show(ui, |ui| self.detail(ui, p));
@@ -2312,6 +2802,10 @@ impl App {
         if what.contains("trip") && self.trip.is_none() && !self.kinds.is_empty() {
             self.open_trip();
         }
+        if what.contains("newest") {
+            self.stale |= self.sort != Sort::Newest;
+            self.sort = Sort::Newest;
+        }
         if let Some(k) = KINDS.into_iter().find(|k| what.contains(&format!("kind={k}"))) {
             self.stale |= self.kind != Some(k);
             self.kind = Some(k);
@@ -2330,7 +2824,7 @@ impl App {
         if what.ends_with("wide") {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1280.0, 720.0)));
         }
-        if self.busy.is_some() || self.searching || self.offer.is_some() || self.thumbs.values().any(|t| matches!(t, Thumb::Wait)) {
+        if self.busy.is_some() || !self.reading.is_empty() || self.searching || self.offer.is_some() || self.thumbs.values().any(|t| matches!(t, Thumb::Wait)) {
             return;
         }
         if parts.next().is_some_and(|x| x.starts_with("get")) && self.ready.is_none() && self.ask.is_none() && left > 30 {

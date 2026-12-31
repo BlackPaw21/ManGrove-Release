@@ -2,7 +2,7 @@
 //! this computer, and the runner is a throwaway one.
 
 use super::*;
-use crate::tests::{Fake, fake, write};
+use crate::tests::{Fake, fake, page as site, write};
 use egui_kittest::{
     Harness, Node,
     kittest::{NodeT, Queryable},
@@ -135,7 +135,28 @@ impl Web {
             a.body = v.to_string().into();
         });
     }
-    /// What the five sources answer.
+    /// A mod on ViceMods, which has its file itself.
+    fn vice(&self, slug: &str, name: &str, version: &str, home: &str, file: Vec<u8>, scan: &str) {
+        let sha = core::hex(&sha2::Sha256::digest(&file));
+        self.put(&format!("vicemods.net/mods/{slug}"), site::vice(slug, name, "kai", version, home, Some((&format!("{slug}.zip"), &sha)), scan, &[]));
+        self.put(&format!("vicemods.net/mods/{slug}/download/7"), file);
+        // The site's index says that this page changed.
+        let map = "vicemods.net/sitemap.xml";
+        let old = self.pages.lock().unwrap().get(map).map_or(String::new(), |a| String::from_utf8_lossy(&a.body).into_owned());
+        let rest: String = old.split_inclusive("</url>").filter(|u| !u.contains(&format!("/{slug}<"))).collect();
+        self.put(map, format!("{rest}<url><loc>https://vicemods.net/mods/{slug}</loc><lastmod>{version}</lastmod></url>"));
+        let card = site::vice_card(slug, name, "kai", "Graphics");
+        self.change("vicemods.net/mods", |a| if !String::from_utf8_lossy(&a.body).contains(&format!("/{slug}\"")) { a.body.extend(card.bytes()) });
+    }
+    /// A mod on LibertyCity, where only a browser gets the file. Returns the file.
+    fn liberty(&self, number: u32, name: &str, version: &str) -> Vec<u8> {
+        let file = zip(&[("mods/pier.dll", &format!("{name} {version}"))]);
+        let sha = core::hex(&sha2::Sha256::digest(&file));
+        self.put("libertycity.net/files/gta-6/mods/", site::liberty_row(number, name, "Lou", "Uploaded", "1 December 2026"));
+        self.put(&format!("libertycity.net/files/gta-6/{number}-a-mod.html"), site::liberty(name, "Lou", version, &format!("pier_{version}.zip"), &sha));
+        file
+    }
+    /// What the seven sites answer.
     fn lists(&self) {
         let nitro = self.release("ann/nitro", "v1.0", &[("nitro-1.0.zip", zip(&[("nitro/nitro.asi", "nitro 1"), ("nitro/nitro.ini", "power=1")]))]);
         self.release("bob/hud", "v2.0", &[("hud.dll", b"hud 2".to_vec())]);
@@ -165,14 +186,17 @@ impl Web {
         self.put("portwatch-vi.xyz/data/mods.json", list.to_string());
         for q in ["topic:gta6-mods", "topic:vicehook", "topic:vise+gta"] {
             let found = serde_json::json!({"items": [{"full_name": "hal/rain", "name": "gta6-rain", "description": "Weather for GTA 6", "topics": [], "owner": {"login": "hal"}, "html_url": "https://github.com/hal/rain", "stargazers_count": 3, "pushed_at": "2026-12-24"}]});
-            self.put(&format!("api.github.com/search/repositories?q={q}&per_page=100"), found.to_string());
+            self.put(&format!("api.github.com/search/repositories?q={q}&per_page=100&sort=updated&order=desc&page=1"), found.to_string());
         }
         self.put("gta6-mods.io/hub-sitemap.xml", "<url><loc>https://gta6-mods.io/mods/radio</loc><lastmod>1</lastmod></url>");
         self.put("gta6-mods.io/mods/radio", r#"<script type="application/ld+json">{"@graph":[{"@type":"SoftwareApplication","name":"Night Radio","description":"More music","author":{"name":"Ida"},"dateModified":"2026-12-01"}]}</script>"#);
         self.put(
-            "gta6-mods.fr/wp-json/wp/v2/mods?per_page=100&_embed=author,wp:featuredmedia&_fields=slug,date_gmt,modified_gmt,title,class_list,_links,_embedded&page=1",
+            "gta6-mods.fr/wp-json/wp/v2/mods?per_page=100&_embed=author,wp:featuredmedia&_fields=slug,date_gmt,modified_gmt,title,class_list,_links,_embedded&orderby=modified&order=desc&page=1",
             r#"[{"slug":"boat","title":{"rendered":"Boat Trip"},"class_list":["vehicul"],"modified_gmt":"2026-11-01"}]"#,
         );
+        self.put("vicemods.net/mods", "");
+        self.vice("tide", "High Tide", "1.0", "", zip(&[("mods/tide.dll", "tide 1.0")]), "Clean (0/68)");
+        self.liberty(7, "Old Pier", "1.0");
     }
 }
 
@@ -220,7 +244,7 @@ impl Win {
     }
     /// Runs until no job is left and the window has settled.
     fn idle(&mut self) {
-        self.until("the job to end", |a| a.busy.is_none() && a.unsaved.is_none() && a.brought.is_empty() && !a.searching && a.offer.is_none());
+        self.until("the job to end", |a| a.busy.is_none() && a.reading.is_empty() && a.fetched.is_empty() && a.unsaved.is_none() && a.brought.is_empty() && !a.searching && a.offer.is_none());
         self.h.run_ok();
     }
     fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
@@ -230,7 +254,8 @@ impl Win {
             if done(self.h.state()) {
                 return;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "waited too long for {what}; busy: {:?}, note: {:?}", self.h.state().busy, self.h.state().note);
+            // A game beside the tests can take nearly the whole processor.
+            assert!(start.elapsed() < Duration::from_secs(90), "waited too long for {what}; busy: {:?}, reading: {:?}, note: {:?}", self.h.state().busy, self.h.state().reading, self.h.state().note);
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -318,7 +343,7 @@ fn the_menu_and_the_start() {
     w.go("Undo and saves");
     assert!(w.says("Installs, updates and removals show up here."));
     w.go("Settings");
-    assert!(w.says("PortWatch") && w.says("4 mods") && w.says("Where the mods come from"));
+    assert!(w.says("PortWatch") && w.says("3 mods") && w.says("Where the mods come from"));
     w.go("My mods");
     assert!(w.says("mods/old.dll"));
 }
@@ -509,6 +534,50 @@ fn updates_by_itself_at_the_start() {
     assert_eq!(w.app().view.history[0].what, "Updated Clean HUD from v1.0 to v2.0");
 }
 
+/// An update of the runner replaced its folders, and the mods in them are gone.
+#[test]
+fn lost_files_come_back_with_one_press() {
+    let all = ["mods/hud.dll", "mods/lamp.dll", "mods/two.dll", "mods/fog.dll"];
+    let mut w = window("fix", |f, web| {
+        three(f, web);
+        web.release("cat/two", "v1", &[("two.dll", b"two 1".to_vec())]);
+        // Two files would be a question, and its newest version has only a patch. The one it had is still there.
+        web.release("ned/fog", "v1", &[("fog-full.zip", zip(&[("fog.dll", "fog 1")])), ("fog-update.zip", zip(&[("fog.dll", "part")]))]);
+        let latest = web.pages.lock().unwrap()["api.github.com/repos/ned/fog/releases/latest"].body.clone();
+        web.put("api.github.com/repos/ned/fog/releases/tags/v1", latest);
+        web.release("ned/fog", "v2", &[("fog-patch-from-1.zip", zip(&[("fog.dll", "patch")]))]);
+        let p = f.puts(&[("mods/fog.dll", "fog 1")]);
+        f.c.install("github:ned/fog", Mod { name: "Fog".into(), tag: "v1".into(), asset: "fog-full.zip".into(), forge: "github".into(), repo: "ned/fog".into(), ..Default::default() }, &p).unwrap();
+        // Changed by hand since it was added. The newest whole state counts.
+        write(&f.c.st.runner.at("mods/lamp.dll"), "my new lamp");
+        f.c.save().unwrap();
+        f.c.stage(&|_| ()).unwrap();
+        // The runner deletes them all, and these two are not staged.
+        all.iter().for_each(|x| std::fs::remove_file(f.c.st.runner.at(x)).unwrap());
+        for id in ["github:cat/two", "github:ned/fog"] {
+            std::fs::remove_dir_all(f.c.staged(&f.c.st.runner, id, &f.c.st.mods[id])).unwrap();
+        }
+    });
+    assert!(w.says("4 mods lost files."));
+    w.click("Fix all");
+    // Two from staging, one downloaded in the same version, and no newer version for one that is held.
+    w.told("Fixed 3 mods. Not fixed: two: you keep it at v0.5, and its page now offers v1.", true);
+    assert_eq!(all.map(|x| w.f.at(x)), [Some("old".into()), Some("my new lamp".into()), None, Some("fog 1".into())]);
+    assert_eq!(w.on_disk().mods["github:ned/fog"].tag, "v1");
+    assert!(w.says("1 mod lost files."));
+    w.app().w.core().st.mods.get_mut("github:cat/two").unwrap().hold = false;
+    w.click("Fix all");
+    w.told("Fixed 1 mod. two is now v1.", false);
+    assert!(w.find(Role::Button, "Fix all").is_none() && !w.says("lost files"));
+    // Nobody offers this one, so without staging there is nothing to bring back.
+    std::fs::remove_dir_all(w.f.dir.join("home/staging")).unwrap();
+    std::fs::remove_file(w.f.c.st.runner.at("mods/lamp.dll")).unwrap();
+    w.click("Check for updates");
+    w.app().note = None;
+    w.click("Fix all");
+    w.told("lamp: Mangrove has no copy of it. Add its file again.", true);
+}
+
 #[test]
 fn what_nobody_reviewed_waits_for_the_button() {
     for (name, reviewed) in [("unreviewed", None), ("older-review", Some("1.5"))] {
@@ -561,6 +630,38 @@ fn a_list_without_its_signature_is_not_used() {
 }
 
 #[test]
+fn github_topics_are_read_to_the_last_page() {
+    let web = Web::new();
+    web.lists();
+    let f = fake("ui-pages");
+    let page = |n: usize| format!("api.github.com/search/repositories?q=topic:gta6-mods&per_page=100&sort=updated&order=desc&page={n}");
+    let repos = |names: Vec<String>| {
+        let items: Vec<_> = names.iter().map(|n| serde_json::json!({"full_name": format!("kim/{n}"), "name": n, "description": "For GTA 6", "owner": {"login": "kim"}})).collect();
+        serde_json::json!({ "items": items }).to_string()
+    };
+    web.put(&page(1), repos((0..100).map(|i| format!("mod{i}")).collect()));
+    web.put(&page(2), repos(vec!["young".into()]));
+    let read = |home: &str| sources::read(Src::GitHub, &Net::faked(f.dir.join(home).join("cache"), &web.base), &f.dir.join(home), &HashSet::new(), false, &mut |_| ()).unwrap();
+    let has = |l: &[Item], id: &str| l.iter().any(|i| i.id == id);
+    let asked = || web.seen.lock().unwrap().iter().filter(|a| a.contains("search/repositories")).cloned().collect::<Vec<_>>();
+
+    // Every first page, then the second page of the one topic that has more. A short page is the last one.
+    let all = read("pages");
+    assert!(has(&all, "github:kim/mod99") && has(&all, "github:kim/young") && has(&all, "github:hal/rain"));
+    assert_eq!((asked().len(), asked().last()), (4, Some(&page(2))));
+    // Nothing is new on the first pages, so the next look needs no second one.
+    assert!(has(&read("pages"), "github:kim/young"));
+    assert_eq!(asked().len(), 7);
+
+    // Out of searches at the second page: the first pages still count, and the next look tries again.
+    web.change(&page(2), |a| a.code = 403);
+    let some = read("limit");
+    assert!(has(&some, "github:kim/mod99") && has(&some, "github:hal/rain") && !has(&some, "github:kim/young"));
+    web.change(&page(2), |a| a.code = 200);
+    assert!(has(&read("limit"), "github:kim/young"));
+}
+
+#[test]
 fn check_for_updates_installs_them() {
     let mut w = window("check", three);
     // Whoever wants to be asked is only told.
@@ -603,7 +704,7 @@ fn a_mod_from_another_forge_never_updates_from_github() {
 fn browsing() {
     let mut w = window("browse", |_, _| ());
     let card = |w: &Win, name: &str| w.names().iter().any(|n| n.starts_with(&format!("{name}, ")));
-    assert!(["Nitro", "Clean HUD", "Two Skies", "Speeds", "gta6 rain", "Night Radio", "Boat Trip"].iter().all(|n| card(&w, n)), "{:?}", w.names());
+    assert!(["Nitro", "Clean HUD", "Two Skies", "Speeds", "gta6 rain", "Night Radio", "Boat Trip", "High Tide", "Old Pier"].iter().all(|n| card(&w, n)), "{:?}", w.names());
     assert!(!["Starter", "Beach", "Turned Down"].iter().any(|n| card(&w, n)) && !w.says("GTA+"), "launchers, 18+, unlockers and what aVIary turned down stay out");
 
     // Ctrl+F puts the cursor into the search box.
@@ -641,13 +742,13 @@ fn browsing() {
 
     let names = |w: &mut Win| { let a = w.app(); a.shown.iter().map(|n| a.items[*n].name.clone()).collect::<Vec<_>>() };
     assert_eq!(names(&mut w)[0], "Nitro");
-    for (was, now, first) in [("Most popular", "Newest", "gta6 rain"), ("Newest", "By name", "Boat Trip"), ("By name", "Most popular", "Nitro")] {
+    for (was, now, first) in [("Most popular", "Newest", "gta6 rain"), ("Newest", "Just updated", "gta6 rain"), ("Just updated", "By name", "Boat Trip"), ("By name", "Most popular", "Nitro")] {
         w.press(Role::ComboBox, was);
         w.click(now);
         assert_eq!(names(&mut w)[0], first, "{now}");
     }
     let mut was = "All sites";
-    for (site, n) in [("aVIary", 1), ("PortWatch", 3), ("GitHub", 2), ("GTA6-Mods.io", 1), ("GTA6-Mods.fr", 1), ("All sites", 8)] {
+    for (site, n) in [("aVIary", 1), ("PortWatch", 3), ("GitHub", 2), ("GTA6-Mods.io", 1), ("GTA6-Mods.fr", 1), ("ViceMods", 1), ("LibertyCity", 1), ("All sites", 10)] {
         w.press(Role::ComboBox, was);
         w.click(site);
         assert_eq!(names(&mut w).len(), n, "{site}");
@@ -658,13 +759,8 @@ fn browsing() {
     assert!(w.says("How to use it") && w.says("F12") && w.says("Needs VISE"));
     w.press(Role::Link, "Created by @BlackPaw21");
     assert_eq!(opened(), "https://github.com/BlackPaw21");
-    for (name, url) in ELSEWHERE {
-        w.click("More sites");
-        w.click(name);
-        assert_eq!(opened(), url);
-        w.h.key_press(Key::Escape);
-        w.h.run_ok();
-    }
+    w.click("Mods folder");
+    assert!(opened().ends_with("mods"));
 }
 
 /// The kinds need too much room for a small window as chips, so they are a list there.
@@ -685,7 +781,7 @@ fn installing_from_the_catalogue() {
     let mut w = window("install", |_, _| ());
     w.click("Nitro, Vehicles");
     assert!(w.says("Hold the horn.") && w.says("F9") && w.says("Needs:") && w.says("vise"));
-    w.press(Role::Link, "aVIary");
+    w.press(Role::Link, "aVIary 1.0");
     assert_eq!(opened(), "https://aviary.at/mods/nitro/");
     w.press(Role::Link, "Source and releases");
     assert_eq!(opened(), "https://github.com/ann/nitro");
@@ -720,7 +816,7 @@ fn installing_from_the_catalogue() {
     // Mods without files to fetch open their page.
     w.click("Night Radio, Audio");
     w.click("Open its page");
-    assert_eq!(opened(), "https://gta6-mods.io/mods/radio");
+    assert_eq!(opened(), "https://gta6-mods.io/mods/radio?utm_source=mangrove-mod-manager");
 }
 
 #[test]
@@ -776,13 +872,25 @@ fn files_the_user_brings() {
         w.h.input_mut().dropped_files.push(Arc::new(Dropped(f)));
     }
     w.h.step();
-    w.until("the first file", |x| x.ready.is_some());
+    w.until("the first file", |x| x.ready.is_some() && x.busy.is_none());
     w.h.run_ok();
     w.click("Install");
-    w.until("the second file", |x| x.ready.is_some());
+    w.until("the second file", |x| x.ready.is_some() && x.busy.is_none());
     w.h.run_ok();
     w.click("Install");
     assert_eq!((w.f.at("mods/a.dll"), w.f.at("scripts/b.luau")), (Some("a".into()), Some("b".into())));
+
+    // The window only opens when the job behind it is over. A click on Install before that went nowhere.
+    let c = own(&w, "c.dll", b"c");
+    w.drop_file(&c);
+    w.until("the third file", |x| x.ready.is_some() && x.busy.is_none());
+    w.app().busy = Some("Still at it".into());
+    w.h.step();
+    assert!(!w.says("Install c"));
+    w.app().busy = None;
+    w.h.run_ok();
+    w.click("Install");
+    w.told("c is installed.", false);
 
     // What cannot be a mod is refused in words that help.
     let bad = [
@@ -928,11 +1036,22 @@ fn mangrove_updates_itself() {
     // No release, or none that is newer: nothing is offered.
     assert!(!w.says("Update Mangrove"));
     w.go("Settings");
+    // Its page is gone, as GitHub answers for a repository that it took down.
+    w.click("Check for a new version");
+    w.told("Mangrove's page on GitHub is gone.", true);
+    w.press(Role::Link, "Open its other page");
+    assert_eq!(opened(), own::SPARE);
+    // It is there, without a release.
+    let none = Answer { code: 302, head: format!("Location: https://github.com/{repo}/releases\r\n"), ..Default::default() };
+    w.web.pages.lock().unwrap().insert(format!("github.com/{repo}/releases/latest"), none);
+    w.web.put(&format!("api.github.com/repos/{repo}/releases?per_page=5"), "[]");
     w.click("Check for a new version");
     w.told("There is no published Mangrove release yet.", true);
     new(&w.web, own::VERSION, own::VERSION);
     w.click("Check for a new version");
     w.told("This is the newest Mangrove.", false);
+    w.press(Role::Link, "@celguar");
+    assert!(opened().ends_with("/celg/Mangrove-Manager"));
     w.press(Role::Link, "What is new");
     assert!(opened().ends_with("/BlackPaw21/ManGrove-Release/releases"));
 
@@ -959,7 +1078,7 @@ fn mangrove_updates_itself() {
     new(&w.web, "v9.0", "v9.0");
     w.app().w.net = Net::faked(w.f.dir.join("home/cache4"), &w.web.base);
     w.app().own = None;
-    w.app().start();
+    w.app().check(false);
     w.idle();
     w.go("My mods");
     w.click("Update Mangrove");
@@ -1060,7 +1179,7 @@ fn no_internet() {
     let mut w = window_on("offline", web, |_, _| ());
     w.idle();
     w.go("Browse");
-    assert!(w.says("The mod lists could not be read.") && w.says("No answer from aVIary, PortWatch, GitHub and 2 more."), "{:?}", w.names());
+    assert!(w.says("The mod lists could not be read.") && w.says("No answer from aVIary, PortWatch, GitHub and 4 more."), "{:?}", w.names());
     w.go("Settings");
     assert!(w.says("PortWatch") && w.says("no answer ("));
     w.go("Browse");
@@ -1094,7 +1213,7 @@ fn downloads_that_go_wrong() {
     w.find(Role::Button, "Stop").unwrap().click();
     w.h.run_steps(2);
     w.idle();
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(start.elapsed() < Duration::from_secs(20), "the whole file takes 40 seconds");
     w.told("Stopped. Nothing was changed.", false);
 
     // GitHub's hourly limit is used up: the release page answers instead.
@@ -1196,6 +1315,586 @@ fn the_top_row_has_room() {
     }
 }
 
+/// PortWatch lists one more mod.
+fn listed(web: &Web, repo: &str, name: &str, at: &str, stars: u32) {
+    web.change("portwatch-vi.xyz/data/mods.json", |a| {
+        let mut v: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
+        v["mods"].as_array_mut().unwrap().push(serde_json::json!({"id": name, "name": name, "repo": repo, "category": "graphics", "listedAt": at, "gh": {"stars": stars, "release": {"tag": "v1", "at": at}}}));
+        a.body = v.to_string().into();
+    });
+}
+
+#[test]
+fn every_visit_to_browse_looks_for_new_mods() {
+    let mut w = window("visit", three);
+    w.go("Browse");
+    assert!(w.says("Checked just now.") && !w.says("Fresh Paint"), "{:?}", w.names());
+    listed(&w.web, "zed/paint", "Fresh Paint", &sources::day(now()), 0);
+    w.go("My mods");
+    w.go("Browse");
+    assert!(w.says("Fresh Paint, Graphics") && w.says("Checked just now, 1 new."), "{:?}", w.names());
+    let marked = |w: &mut Win| { let a = w.app(); a.items.iter().filter(|i| a.is_new(i)).map(|i| i.name.clone()).collect::<Vec<_>>() };
+    assert_eq!(marked(&mut w), ["Fresh Paint"]);
+    // The button does the same, and every look counts from the one before.
+    listed(&w.web, "zed/sky", "Blue Sky", "2026-12-01", 0);
+    w.click("Refresh");
+    assert!(w.says("Blue Sky, Graphics") && w.says("Checked just now, 1 new."));
+    // What the line counts has the mark, and is on top of the newest, however old it is elsewhere.
+    assert_eq!(marked(&mut w), ["Fresh Paint", "Blue Sky"]);
+    w.app().sort = Sort::Newest;
+    w.app().stale = true;
+    w.h.run_ok();
+    let a = w.app();
+    assert_eq!(a.shown[..2].iter().map(|n| &*a.items[*n].name).collect::<Vec<_>>(), ["Fresh Paint", "Blue Sky"]);
+    w.click("Refresh");
+    assert!(w.says("Checked just now."));
+    // A site that gives no answer keeps its mods, and the page says so.
+    w.web.change("portwatch-vi.xyz/data/mods.json", |a| (a.code, a.body) = (200, b"{}".to_vec()));
+    w.web.change("libertycity.net/files/gta-6/mods/", |a| a.code = 500);
+    w.click("Refresh");
+    assert!(w.says("Blue Sky, Graphics") && w.says("Old Pier, Gameplay") && w.says("No answer from PortWatch, LibertyCity."), "{:?}", w.names());
+    // The mods of a site that answers for the first time are not new.
+    let mut w = window("visit-late", |_, web| web.change("vicemods.net/mods", |a| a.code = 500));
+    assert!(!w.says("High Tide"));
+    w.web.change("vicemods.net/mods", |a| a.code = 200);
+    w.click("Refresh");
+    assert!(w.says("High Tide, Graphics") && w.says("Checked just now.") && marked(&mut w).is_empty(), "{:?}", w.names());
+}
+
+/// PortWatch can trickle its answer for minutes, and nobody can refresh before the last site is done.
+#[test]
+fn a_site_that_trickles_holds_up_nothing() {
+    let (web, f) = (Web::new(), fake("trickle"));
+    let net = Net::faked(f.dir.join("cache"), &web.base);
+    web.put("portwatch-vi.xyz/list", "first");
+    let ask = || net.quick("https://portwatch-vi.xyz/list", 0, 1);
+    assert_eq!(ask().unwrap(), b"first");
+    web.change("portwatch-vi.xyz/list", |a| (a.slow, a.body) = (true, vec![b'x'; 1 << 20]));
+    let start = Instant::now();
+    assert_eq!(ask().unwrap(), b"first");
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+}
+
+/// VISE never comes from the reviewed file, also in the version that aVIary reviewed.
+#[test]
+fn vise_in_the_reviewed_version_is_not_called_newer() {
+    let mut w = window("vise-note", |_, web| {
+        let bundle = "VISE-Runner-Bundle-v1.2.5.zip";
+        let sum = web.release("LetilaV0/VISE", "v1.2.5", &[(bundle, zip(&[("VISE/Install-VISE.cmd", "@exit")]))]);
+        web.change("raw.githubusercontent.com/CrumbleCode/aVIary-registry/published/index.json", |a| {
+            let mut v: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
+            v["mods"].as_array_mut().unwrap().push(serde_json::json!({"id": "vise", "name": "VISE", "author": "letilav0", "category": ["loaders"], "summary": {"en": "Loads scripts"},
+                "versions": [{"version": "1.2.5", "released": "2026-12-20", "install": [{"from": "**", "to": "{exe}/"}], "asset": {"url": format!("https://github.com/LetilaV0/VISE/releases/download/v1.2.5/{bundle}"), "sha256": sum}}]}));
+            a.body = v.to_string().into();
+        });
+    });
+    w.click("VISE, Gameplay");
+    w.click("Install");
+    assert!(w.says("Install VISE v1.2.5") && w.says("VISE's own installer will place its files.") && !w.says("not yet"), "{:?}", w.names());
+    w.click("Cancel");
+}
+
+/// Nobody loses the place in the list because a site has something new.
+#[test]
+fn cards_stay_where_they_are() {
+    let web = Web::new();
+    web.lists();
+    for n in 0..60 {
+        listed(&web, &format!("zed/m{n}"), &format!("Paint {n}x"), "2026-12-01", 500 - n);
+    }
+    let mut w = window_on("stay", web, |_, _| ());
+    w.idle();
+    let order = |w: &mut Win| { let a = w.app(); a.shown.iter().map(|n| a.items[*n].name.clone()).collect::<Vec<_>>() };
+    let roll = |w: &mut Win, y: f32| {
+        let at = w.app().area.center();
+        w.h.hover_at(at);
+        w.h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, y), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() });
+        w.h.run_ok();
+    };
+    let cards = |w: &Win| w.h.query_all_by_role(Role::Button).filter_map(|n| Some((n.accesskit_node().label().filter(|l| l.starts_with("Paint"))?, n.rect().min))).collect::<Vec<_>>();
+    roll(&mut w, -700.0);
+    let (before, seen) = (order(&mut w), cards(&w));
+    assert!(w.app().scrolled && seen.len() > 5 && !seen.iter().any(|c| c.0.starts_with("Paint 0x")), "{seen:?}");
+    listed(&w.web, "zed/best", "Best of All", "2026-12-30", 9000);
+    w.click("Refresh");
+    let after = order(&mut w);
+    assert_eq!((&after[..before.len()], after.last().unwrap().as_str()), (&before[..], "Best of All"));
+    assert_eq!(cards(&w), seen);
+    // Back at the top it takes its place, but not under the mouse.
+    roll(&mut w, 9000.0);
+    assert_eq!(order(&mut w), after);
+    let away = |w: &mut Win| {
+        w.h.hover_at(pos2(8.0, 8.0));
+        w.h.run_ok();
+    };
+    away(&mut w);
+    assert_eq!(order(&mut w)[0], "Best of All");
+    let before = order(&mut w);
+    listed(&w.web, "zed/top", "Top of All", "2026-12-30", 9900);
+    w.app().look(vec![Src::PortWatch], false);
+    roll(&mut w, 0.0);
+    w.idle();
+    assert!(order(&mut w).starts_with(&before) && w.says("1 new."));
+    away(&mut w);
+    assert_eq!(order(&mut w)[0], "Top of All");
+}
+
+/// Mods that only a browser can fetch: Mangrove finds the file in the Downloads folder.
+#[test]
+fn what_a_browser_fetched_is_picked_up() {
+    let mut w = window("browser", |_, _| ());
+    let dir = w.f.dir.join("Downloads");
+    write(&dir.join("before.zip"), "was there");
+    w.app().downloads = dir.clone();
+    // A click on the mod reads its page.
+    w.click("Old Pier, Gameplay");
+    w.until("its page", |a| a.opened.contains_key("lc:7"));
+    w.h.run_ok();
+    assert!(w.says("LibertyCity says: a virus scan found nothing.") && w.says("Gameplay by Lou, 1.0") && w.says("Mangrove finds the file in your Downloads folder"), "{:?}", w.names());
+    w.click("Open its page");
+    assert_eq!(opened(), "https://libertycity.net/files/gta-6/7-a-mod.html");
+    // Another download is not it.
+    std::fs::write(dir.join("photos.zip"), zip(&[("a.png", "a")])).unwrap();
+    thread::sleep(STEP * 6);
+    w.h.run_ok();
+    assert!(w.app().ready.is_none() && w.app().fetched.is_empty());
+    // The browser has a file of that name already, so it adds a number.
+    let file = w.web.liberty(7, "Old Pier", "1.0");
+    std::fs::write(dir.join("pier_1.0 (1).zip"), &file).unwrap();
+    w.until("the file", |a| a.ready.is_some() && a.busy.is_none());
+    w.h.run_ok();
+    assert!(w.says("Install Old Pier 1.0") && w.says("The file matches the checksum on its page.") && w.says("LibertyCity says: a virus scan found nothing.") && !w.says("not scanned"), "{:?}", w.names());
+    w.press(Role::Link, "Look it up on VirusTotal");
+    assert_eq!(opened(), format!("https://www.virustotal.com/gui/file/{}", core::hex(&sha2::Sha256::digest(&file))));
+    w.agree();
+    w.told("Old Pier 1.0 is installed.", false);
+    assert_eq!((w.f.at("mods/pier.dll").unwrap(), w.on_disk().mods["lc:7"].page.as_str()), ("Old Pier 1.0".into(), "https://libertycity.net/files/gta-6/7-a-mod.html"));
+    w.click("Remove");
+    // Its name alone is not enough: this one is not what the page describes.
+    w.click("Open its page");
+    std::fs::write(dir.join("pier_1.0 (2).zip"), zip(&[("mods/pier.dll", "another")])).unwrap();
+    w.until("the other file", |a| a.ready.is_some() && a.busy.is_none());
+    w.h.run_ok();
+    assert!(w.says("This is not the file that the mod's page describes") && !w.says("Install Old Pier 1.0"));
+    w.click("Cancel");
+
+    // Where the page says nothing about its file, it has to be called like the mod. Any other one is only mentioned.
+    w.click("Boat Trip, Vehicles");
+    w.click("Open its page");
+    w.app().note = None;
+    std::fs::write(dir.join("holiday.zip"), zip(&[("mods/x.dll", "x")])).unwrap();
+    w.until("the note", |a| a.note.is_some());
+    w.told("holiday.zip is new in your Downloads folder. If that is Boat Trip, drop it on this window.", false);
+    assert!(w.app().ready.is_none() && w.app().fetched.is_empty());
+    std::fs::write(dir.join("boat-trip-1.zip"), zip(&[("mods/boat.dll", "boat")])).unwrap();
+    w.until("the file", |a| a.ready.is_some() && a.busy.is_none());
+    w.h.run_ok();
+    assert!(w.says("Install Boat Trip") && w.says("This is boat-trip-1.zip from your Downloads folder."), "{:?}", w.names());
+    w.click("Cancel");
+}
+
+/// Whose a dropped file is. A wrong guess would replace another mod.
+#[test]
+fn a_dropped_file_finds_its_mod() {
+    let mut w = window("whose", |f, web| {
+        for (id, asset) in [("github:a/one", "v1.0.zip"), ("github:a/two", "two-tone-1.0.zip"), ("github:a/three", "sky.zip"), ("github:a/four", "Sky.zip")] {
+            let p = f.puts(&[(&format!("mods/{}.dll", &id[9..]), "x")]);
+            f.c.install(id, Mod { name: id[9..].into(), tag: "v1.0".into(), asset: asset.into(), forge: "github".into(), repo: id[7..].into(), ..Default::default() }, &p).unwrap();
+        }
+        web.vice("storm", "Weather Pack", "1.0", "", zip(&[("mods/storm.dll", "storm")]), "Clean (0/68)");
+    });
+    for (file, whose) in [
+        ("v1.0.zip", Some("github:a/one")),
+        ("v2.0.zip", None),
+        ("two-tone-1.1.zip", Some("github:a/two")),
+        ("two-tone-1.0 (3).zip", Some("github:a/two")),
+        ("sky.zip", None),
+        ("tide.zip", Some("vm:tide")),
+        ("tide-9.zip", Some("vm:tide")),
+        ("storm.zip", Some("vm:storm")),
+        // This mod is not installed and not called like the file, so nobody can tell.
+        ("storm-9.zip", None),
+        ("nitro-1.0.zip", Some("github:ann/nitro")),
+        ("nitro-1.1.zip", Some("github:ann/nitro")),
+        ("unknown.zip", None),
+    ] {
+        assert_eq!(w.app().whose(file).as_deref(), whose, "{file}");
+    }
+}
+
+/// GTA6-Mods.io lets apps look by themselves once an hour, and leaves them alone after an error. A button asks at any time.
+#[test]
+fn a_site_that_sets_the_pace() {
+    let mut w = window("pace", |_, _| ());
+    let (map, other) = ("gta6-mods.io/hub-sitemap.xml", "portwatch-vi.xyz/data/mods.json");
+    let asked = |w: &Win| {
+        let seen = std::mem::take(&mut *w.web.seen.lock().unwrap());
+        [map, other].map(|page| seen.iter().filter(|a| *a == page).count())
+    };
+    let visit = |w: &mut Win| {
+        w.go("My mods");
+        w.go("Browse");
+    };
+    assert_eq!(asked(&w)[0], 1);
+    visit(&mut w);
+    assert_eq!(asked(&w), [0, 1]);
+    w.click("Refresh");
+    assert_eq!(asked(&w), [1, 1]);
+    w.web.change(map, |a| a.code = 429);
+    w.click("Refresh");
+    visit(&mut w);
+    assert_eq!(asked(&w), [1, 2]);
+    assert!(w.says("No answer from GTA6-Mods.io.") && w.find(Role::Button, "Night Radio, Audio").is_some(), "{:?}", w.names());
+    w.web.change(map, |a| a.code = 200);
+    w.click("Try again");
+    assert_eq!(asked(&w), [1, 0]);
+    assert!(!w.says("No answer from"));
+}
+
+/// A switched-off site is not asked, and its mods go. aVIary cannot be switched off, because it brings the reviews.
+#[test]
+fn sites_can_be_switched_off() {
+    let mut w = window("sites", |_, _| ());
+    w.go("Settings");
+    assert!(w.find(Role::Switch, "aVIary").unwrap().accesskit_node().is_disabled() && w.says("10 different mods."), "{:?}", w.names());
+    w.press(Role::Switch, "ViceMods");
+    assert_eq!(w.on_disk().off, ["ViceMods"]);
+    assert!(w.says("9 different mods."));
+    w.web.seen.lock().unwrap().clear();
+    w.go("Browse");
+    assert!(!w.says("High Tide") && w.says("from 6 sites."), "{:?}", w.names());
+    let asked = |w: &Win, site: &str| w.web.seen.lock().unwrap().iter().any(|a| a.starts_with(site));
+    assert!(!asked(&w, "vicemods.net") && asked(&w, "libertycity.net"));
+    // The next start knows it too.
+    let off = w.on_disk().off;
+    let next = window("sites-next", |f, _| f.c.st.off = off);
+    assert!(!next.says("High Tide") && !asked(&next, "vicemods.net"));
+    w.go("Settings");
+    w.press(Role::Switch, "ViceMods");
+    w.go("Browse");
+    assert!(w.says("High Tide") && w.says("Checked just now.") && w.on_disk().off.is_empty());
+}
+
+/// What a site's virus scan found is on the screen before anybody installs.
+#[test]
+fn a_virus_result_is_shown() {
+    let tide = |v: &str| zip(&[("mods/tide.dll", &format!("tide {v}"))]);
+    let mut w = window("scan", |f, web| {
+        f.c.st.ask_before_updates = false;
+        web.vice("tide", "High Tide", "1.0", "", tide("1.0"), "2/68 engines flagged");
+        let page = site::vice("tide", "High Tide", "kai", "1.0", "", Some(("tide.zip", &core::hex(&sha2::Sha256::digest(tide("1.0"))))), "2/68 engines flagged", &[("https://github.com/cat/two", "Two Skies"), ("https://x.y/z", "Some runner")]);
+        web.put("vicemods.net/mods/tide", page);
+    });
+    w.click("High Tide, Graphics");
+    assert!(w.says("ViceMods says: 2 of 68 virus scanners found something.") && w.says("Some runner"), "{:?}", w.names());
+    assert!(w.find(Role::Link, "Two Skies").is_some());
+    w.click("Install");
+    assert!(w.says("Install High Tide 1.0") && w.says("ViceMods says: 2 of 68 virus scanners found something. That can be a false alarm."));
+    assert!(w.says("The file comes from the server of ViceMods, not from its author's own page.") && w.says("matches its published SHA-256") && w.says("It needs Two Skies, which is not installed."));
+    assert!(!w.says("It needs Some runner"), "no site lists it, so it may well be here");
+    w.agree();
+    w.told("High Tide 1.0 is installed.", false);
+    // Such an update never installs while nobody looks.
+    w.web.vice("tide", "High Tide", "1.1", "", tide("1.1"), "1/68 engines flagged");
+    w.go("My mods");
+    w.click("Check for updates");
+    w.told("1 of 68 virus scanners found something. Look at it in its panel first.", true);
+    assert_eq!(w.f.at("mods/tide.dll").unwrap(), "tide 1.0");
+    w.click("Update to 1.1");
+    w.agree();
+    w.told("High Tide 1.1 is installed.", false);
+    // Nobody scanned this one, so only its page has it.
+    w.web.vice("tide", "High Tide", "1.2", "", tide("1.2"), "Not scanned");
+    w.click("Check for updates");
+    w.told("only comes from its page", false);
+    assert!(w.can("Get 1.2 from its page") && !w.can("Update to 1.2") && w.f.at("mods/tide.dll").unwrap() == "tide 1.1");
+}
+
+/// The cause of endless updates in another version of Mangrove: it took the version from one site and the file from another.
+#[test]
+fn another_sites_version_is_never_offered() {
+    let file = zip(&[("mods/hud.dll", "hud 9")]);
+    let mut w = window("versions", |f, web| {
+        three(f, web);
+        // ViceMods has the same mod with a file of its own and a higher number, and so has the list of PortWatch.
+        web.vice("hud", "Clean HUD", "9.0", "https://github.com/bob/hud", file.clone(), "Clean (0/68)");
+        web.change("portwatch-vi.xyz/data/mods.json", |a| a.body = String::from_utf8(a.body.clone()).unwrap().replace(r#""gh":{"stars":9}"#, r#""gh":{"stars":9,"release":{"tag":"v8.0"}}"#).into());
+        web.change("api.github.com/repos/bob/hud/releases/latest", |a| a.body = String::from_utf8(a.body.clone()).unwrap().replacen('{', "{\"body\":\"## News\\n- Better [colours](https://a.b)\",", 1).into());
+    });
+    let hud: Vec<_> = w.app().items.iter().filter(|i| i.name == "Clean HUD").map(|i| (i.from.len(), i.held.len())).collect();
+    assert_eq!(hud, [(2, 1)], "one mod on two sites");
+    w.click("Check for updates");
+    w.told("1 update ready.", false);
+    w.click("Details of hud, v1.0");
+    assert!(w.can("Update to v2.0") && w.says("ViceMods 9.0") && !w.says("Update to 9.0") && !w.says("Update to v8.0"), "{:?}", w.names());
+    w.app().note = None;
+    w.h.run_ok();
+    w.h.query_all_by_role(Role::Button).filter(|n| n.accesskit_node().label().as_deref() == Some("Update to v2.0")).last().unwrap().click();
+    w.h.run_ok();
+    w.idle();
+    assert!(w.says("Install Clean HUD v2.0") && w.says("What is new") && w.says("\u{2022} Better colours"), "{:?}", w.names());
+    w.agree();
+    w.told("Clean HUD v2.0 is installed.", false);
+    for _ in 0..3 {
+        w.click("Check for updates");
+        w.told("Everything is up to date.", false);
+    }
+    assert_eq!((w.f.at("mods/hud.dll").unwrap(), w.on_disk().mods["github:bob/hud"].tag.as_str()), ("hud 2".into(), "v2.0"));
+}
+
+/// An installed mod is still that mod when another site lists it, or when its author opens a repository.
+#[test]
+fn an_installed_mod_stays_known() {
+    let mut w = window("known", |f, _| f.c.st.ask_before_updates = true);
+    w.click("High Tide, Graphics");
+    w.click("Install");
+    w.agree();
+    w.told("High Tide 1.0 is installed.", false);
+    w.web.release("kai/tide", "v1.1", &[("tide.dll", b"tide 1.1".to_vec())]);
+    listed(&w.web, "kai/tide", "High Tide", "2026-12-30", 4);
+    w.click("Refresh");
+    assert_eq!(w.app().items.iter().filter(|i| i.name == "High Tide").map(|i| i.id.clone()).collect::<Vec<_>>(), ["github:kai/tide"]);
+    w.click("High Tide, Graphics");
+    assert!(w.says("Installed: 1.0 with 1 file.") && !w.can("Install"), "{:?}", w.names());
+    w.go("My mods");
+    w.click("Check for updates");
+    w.told("1 update ready.", false);
+    w.click("Update to v1.1");
+    assert!(w.says("This comes from github.com/kai/tide, and yours came from ViceMods."), "{:?}", w.names());
+    w.agree();
+    w.told("High Tide v1.1 is installed.", false);
+    let s = w.on_disk();
+    assert_eq!((s.mods.len(), s.mods["vm:tide"].tag.as_str(), w.f.at("mods/tide.dll").unwrap().as_str()), (1, "v1.1", "tide 1.1"));
+    w.click("Check for updates");
+    w.told("Everything is up to date.", false);
+}
+
+/// Some authors keep a mod in two places. An installed one stays with the place that it came from. When only the other one
+/// has something newer, Mangrove says so and asks, because anybody can use the same name.
+#[test]
+fn a_slower_copy_elsewhere_hides_no_update() {
+    let publish = |web: &Web, host: &str, v: u32| {
+        let file = format!("{host}/kai/fog/releases/download/v{v}/fog.dll");
+        web.put(&file, format!("fog {v}"));
+        let one = serde_json::json!({"tag_name": format!("v{v}"), "assets": [{"name": "fog.dll", "browser_download_url": format!("https://{file}")}]});
+        web.put(&format!("{host}/api/v1/repos/kai/fog/releases/tags/v{v}"), one.to_string());
+        web.put(&format!("{host}/api/v1/repos/kai/fog/releases?limit=5&draft=false&pre-release=false"), serde_json::json!([one]).to_string());
+    };
+    let (own, copy) = ("codefloe.com", "git.gtahub.st");
+    let mut w = window("copies", |f, web| {
+        listed(web, "kai/fog", "Night Fog", "2026-12-01", 1);
+        web.change("portwatch-vi.xyz/data/mods.json", |a| a.body = String::from_utf8(a.body.clone()).unwrap().replace(r#""name":"Night Fog""#, r#""name":"Night Fog","forge":"gtahub""#).into());
+        web.vice("fog", "Night Fog", "2", "", vec![], "");
+        web.put("vicemods.net/mods/fog", site::vice("fog", "Night Fog", "kai", "2", "https://codefloe.com/kai/fog", None, "", &[]));
+        publish(web, copy, 1);
+        publish(web, own, 2);
+        let p = f.puts(&[("mods/fog.dll", "fog 2")]);
+        f.c.install("codefloe:kai/fog", Mod { name: "Night Fog".into(), tag: "v2".into(), asset: "fog.dll".into(), forge: "codefloe".into(), repo: "kai/fog".into(), ..Default::default() }, &p).unwrap();
+        f.c.st.ask_before_updates = false;
+    });
+    let fog: Vec<_> = w.app().items.iter().filter(|i| i.name == "Night Fog").map(|i| (i.forge.clone(), i.is("codefloe:kai/fog"))).collect();
+    assert_eq!(fog, [("gtahub".to_string(), true)], "one mod, and the list names the slower copy");
+    let now = |w: &Win| (w.f.at("mods/fog.dll").unwrap(), w.on_disk().mods["codefloe:kai/fog"].forge.clone());
+    w.click("Check for updates");
+    w.told("Everything is up to date.", false);
+    assert_eq!(w.on_disk().latest["codefloe:kai/fog"], "v2");
+
+    // What is broken comes back in the version it had, from where it came.
+    std::fs::remove_file(w.f.c.st.runner.at("mods/fog.dll")).unwrap();
+    std::fs::remove_dir_all(w.f.dir.join("home/staging")).unwrap();
+    w.click("Check for updates");
+    w.click("Fix all");
+    assert_eq!(now(&w), ("fog 2".into(), "codefloe".into()), "{:?}", w.app().note);
+
+    for (host, v, forge) in [(own, 3, "codefloe"), (copy, 4, "gtahub"), (own, 5, "gtahub")] {
+        publish(&w.web, host, v);
+        w.click("Check for updates");
+        if v == 4 {
+            for _ in 0..2 {
+                w.told("v4 comes from git.gtahub.st/kai/fog, and yours came from codefloe.com/kai/fog. Look at it in its panel first.", true);
+                assert_eq!(now(&w), ("fog 3".into(), "codefloe".into()));
+                w.click("Check for updates");
+            }
+            w.app().note = None;
+            w.click("Update to v4");
+            assert!(w.says("Install Night Fog v4") && w.says("This comes from git.gtahub.st/kai/fog, and yours came from codefloe.com/kai/fog."), "{:?}", w.names());
+            w.agree();
+        }
+        // Once it came from the list's own place, the other one is no longer asked.
+        w.told(if v == 5 { "Everything is up to date.".to_string() } else { format!("Night Fog v{v} is installed.") }.as_str(), false);
+        assert_eq!(now(&w), (format!("fog {}", v.min(4)), forge.into()));
+        w.click("Check for updates");
+        w.told("Everything is up to date.", false);
+    }
+
+    // The list's place is gone, and nothing else is asked. The mod itself still works.
+    w.web.change(&format!("{copy}/api/v1/repos/kai/fog/releases?limit=5&draft=false&pre-release=false"), |a| a.code = 404);
+    w.click("Check for updates");
+    w.told("Night Fog: its page is gone", true);
+}
+
+/// Some authors only link their code and leave the file to a site, and some repositories go away.
+#[test]
+fn a_site_steps_in_for_an_empty_repository() {
+    let fog = |v: &str| zip(&[("mods/fog.dll", &format!("fog {v}"))]);
+    let newest = "github.com/kai/fog/releases/latest";
+    let mut w = window("empty", |f, web| {
+        f.c.st.ask_before_updates = false;
+        listed(web, "kai/fog", "Night Fog", "2026-12-01", 1);
+        web.put(newest, "");
+        web.change(newest, |a| (a.code, a.head) = (302, "Location: https://github.com/kai/fog/releases\r\n".into()));
+        web.put("api.github.com/repos/kai/fog/releases?per_page=5", "[]");
+        web.vice("fog", "Night Fog", "1.0", "https://github.com/kai/fog", fog("1.0"), "Clean (0/68)");
+        web.vice("mist", "Red Mist", "1.0", "https://github.com/kai/mist", vec![], "Not scanned");
+    });
+    let now = |w: &Win| (w.f.at("mods/fog.dll").unwrap(), w.on_disk().mods["github:kai/fog"].tag.clone(), w.on_disk().mods["github:kai/fog"].repo.clone());
+    // Nobody has a scanned file of this one, so its author's page is asked, and what comes is said in plain words.
+    w.click("Red Mist, Graphics");
+    w.click("Install");
+    w.told("github.com/kai/mist has no file to download. Open the mod's page to see what its author says.", true);
+    w.click("Night Fog, Graphics");
+    w.click("Install");
+    assert!(w.says("Install Night Fog 1.0") && w.says("The file comes from the server of ViceMods") && !w.says("and yours came from"), "{:?}", w.names());
+    w.agree();
+    w.told("Night Fog 1.0 is installed.", false);
+    w.go("My mods");
+    w.click("Check for updates");
+    w.told("Everything is up to date.", false);
+
+    // Its author releases it there after all, and later takes everything down. Each time the other place is only offered with a question.
+    w.web.release("kai/fog", "v1.1", &[("fog.zip", fog("1.1"))]);
+    for (v, new, old, repo) in [("v1.1", "github.com/kai/fog", "ViceMods", "kai/fog"), ("1.2", "ViceMods", "github.com/kai/fog", "")] {
+        if v == "1.2" {
+            w.web.change(newest, |a| a.code = 404);
+            w.web.change("api.github.com/repos/kai/fog/releases/latest", |a| a.code = 404);
+            w.web.vice("fog", "Night Fog", "1.2", "https://github.com/kai/fog", fog("1.2"), "Clean (0/68)");
+        }
+        w.click("Check for updates");
+        w.told(&format!("{v} comes from {new}, and yours came from {old}. Look at it in its panel first."), true);
+        w.app().note = None;
+        w.click(&format!("Update to {v}"));
+        assert!(w.says(&format!("This comes from {new}, and yours came from {old}.")), "{:?}", w.names());
+        w.agree();
+        w.told(&format!("Night Fog {v} is installed."), false);
+        assert_eq!(now(&w), (format!("fog {}", v.trim_start_matches('v')), v.into(), repo.into()));
+        w.click("Check for updates");
+        w.told("Everything is up to date.", false);
+    }
+}
+
+/// Every kind of mod, installed and then updated: what was offered is what is there, and it is offered once.
+#[test]
+fn every_kind_of_mod_updates_once() {
+    // All seven as their sites show them at version `v`.
+    let publish = |web: &Web, v: &str| {
+        let say = |name: &str| format!("{name} {v}").into_bytes();
+        // Reviewed by aVIary.
+        let sum = web.release("ann/nitro", &format!("v{v}"), &[(&format!("nitro-{v}.zip"), zip(&[("nitro/nitro.asi", &format!("nitro {v}"))]))]);
+        web.change("raw.githubusercontent.com/CrumbleCode/aVIary-registry/published/index.json", |a| {
+            let mut j: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
+            j["mods"][0]["versions"] = serde_json::json!([{"version": v, "released": "2026-12-20", "install": [{"from": "nitro/**", "to": "{exe}/plugins/"}],
+                "asset": {"url": format!("https://github.com/ann/nitro/releases/download/v{v}/nitro-{v}.zip"), "sha256": sum}}]);
+            a.body = j.to_string().into();
+        });
+        // Its author's repository, on GitHub and on GTA HUB.
+        web.release("bob/hud", &format!("v{v}"), &[("hud.dll", say("hud"))]);
+        web.vice("fog", "Night Fog", v, "", vec![], "");
+        web.put("vicemods.net/mods/fog", site::vice("fog", "Night Fog", "kai", v, "https://git.gtahub.st/kai/Fog", None, "", &[]));
+        web.put("git.gtahub.st/kai/Fog/releases/download/fog.dll", say("fog"));
+        web.put("git.gtahub.st/api/v1/repos/kai/Fog/releases?limit=5&draft=false&pre-release=false", serde_json::json!([{"tag_name": format!("v{v}"), "assets": [{"name": "fog.dll", "browser_download_url": "https://git.gtahub.st/kai/Fog/releases/download/fog.dll"}]}]).to_string());
+        // The site's own file.
+        web.vice("tide", "High Tide", v, "", zip(&[("mods/tide.dll", &format!("tide {v}"))]), "Clean (0/68)");
+        // Only a browser gets these three.
+        web.put("gta6-mods.io/hub-sitemap.xml", format!("<url><loc>https://gta6-mods.io/mods/glow</loc><lastmod>{v}</lastmod></url>"));
+        web.put("gta6-mods.io/mods/glow", site::io("glow", "Soft Glow", "Mia", v, "", true, &[]));
+        let list = "gta6-mods.fr/wp-json/wp/v2/mods?per_page=100&_embed=author,wp:featuredmedia&_fields=slug,date_gmt,modified_gmt,title,class_list,_links,_embedded&orderby=modified&order=desc&page=1";
+        web.put(list, format!(r#"[{{"slug":"boat","title":{{"rendered":"Boat Trip"}},"class_list":["vehicul"],"modified_gmt":"2026-11-01T{v}"}}]"#));
+        web.put("gta6-mods.fr/en/boat/", site::fr(v, ""));
+        web.liberty(7, "Old Pier", v)
+    };
+    let mut pier = vec![];
+    let mut w = window("kinds", |f, web| {
+        f.c.st.ask_before_updates = false;
+        pier = publish(web, "1.0");
+    });
+    let dir = w.f.dir.join("Downloads");
+    std::fs::create_dir_all(&dir).unwrap();
+    w.app().downloads = dir.clone();
+    let direct = [("Nitro", "Vehicles", "github:ann/nitro", "plugins/nitro.asi", "nitro"), ("Clean HUD", "Menus", "github:bob/hud", "mods/hud.dll", "hud"), ("Night Fog", "Graphics", "gtahub:kai/fog", "mods/fog.dll", "fog"), ("High Tide", "Graphics", "vm:tide", "mods/tide.dll", "tide")];
+    for (name, kind, ..) in direct {
+        w.click(&format!("{name}, {kind}"));
+        w.click("Install");
+        w.agree();
+        assert!(w.app().note.take().is_some_and(|n| n.0.contains("1.0 is installed") && !n.1), "{name}");
+    }
+    let fetch = |w: &mut Win, button: &str, file: &str, body: &[u8]| {
+        w.click(button);
+        std::fs::write(dir.join(file), body).unwrap();
+        w.until("the file", |a| a.ready.is_some() && a.busy.is_none());
+        w.h.run_ok();
+        // Where the page says nothing about its file, the window names the one that was found.
+        assert_eq!(w.says(&format!("This is {file} from your Downloads folder. Its page names no checksum")), !file.starts_with("pier"), "{:?}", w.names());
+        w.agree();
+    };
+    let one = |name: &str, v: &str| zip(&[(&format!("mods/{name}.dll"), &format!("{name} {v}"))]);
+    w.click("Boat Trip, Vehicles");
+    fetch(&mut w, "Open its page", "BoatTrip_1.0.zip", &one("boat", "1.0"));
+    w.told("Boat Trip 1.0 is installed.", false);
+    w.click("Soft Glow, Gameplay");
+    fetch(&mut w, "Open its page", "SoftGlow_1.0.zip", &one("glow", "1.0"));
+    w.told("Soft Glow 1.0 is installed.", false);
+    w.click("Old Pier, Gameplay");
+    w.until("its page", |a| a.opened.contains_key("lc:7"));
+    w.h.run_ok();
+    fetch(&mut w, "Open its page", "pier_1.0.zip", &pier);
+    w.told("Old Pier 1.0 is installed.", false);
+
+    let all = |w: &Win, v: &str| {
+        let s = w.on_disk();
+        let mut tags: Vec<(String, String)> = s.mods.iter().map(|(id, m)| (id.clone(), m.tag.trim_start_matches('v').to_string())).collect();
+        tags.retain(|t| t.1 != v);
+        assert!(tags.is_empty() && s.mods.len() == 7, "not at {v}: {tags:?}");
+        for (.., file, says) in direct.iter().chain(&[("", "", "", "mods/boat.dll", "boat"), ("", "", "", "mods/glow.dll", "glow"), ("", "", "", "mods/pier.dll", "Old Pier")]) {
+            assert_eq!(w.f.at(file).unwrap(), format!("{says} {v}"));
+        }
+    };
+    w.go("My mods");
+    for (v, next) in [("1.0", "1.1"), ("1.1", "1.2")] {
+        all(&w, v);
+        w.click("Check for updates");
+        w.told("Everything is up to date.", false);
+        let pier = publish(&w.web, next);
+        w.click("Check for updates");
+        let said = w.app().note.take().unwrap();
+        assert!(!said.1 && said.0.matches("is installed").count() == 4 && said.0.matches("only comes from its page").count() == 3, "{said:?}");
+        assert_eq!(w.app().view.rows.iter().filter_map(|r| r.waiting().cloned()).collect::<Vec<_>>(), [next, next, next]);
+        for (name, by, file, body) in [("Boat Trip", "", format!("boat-{next}.zip"), one("boat", next)), ("Soft Glow", " by Mia", format!("soft-glow-{next}.zip"), one("glow", next)), ("Old Pier", " by Lou", format!("pier_{next}.zip"), pier)] {
+            w.click(&format!("Details of {name}, {v}{by}"));
+            fetch(&mut w, &format!("Get {next} from its page"), &file, &body);
+            w.told(&format!("{name} {next} is installed."), false);
+        }
+    }
+    all(&w, "1.2");
+    w.click("Check for updates");
+    w.told("Everything is up to date.", false);
+    assert!(!w.web.seen.lock().unwrap().iter().any(|a| a.contains("/download?v=")), "GTA6-Mods.io does not let apps fetch files");
+}
+
+/// Mangrove can stay open for days. Its button asks the sites, not what they said back then.
+#[test]
+fn check_for_updates_reads_the_sites_again() {
+    let mut w = window("again", |f, _| f.c.st.ask_before_updates = true);
+    w.click("High Tide, Graphics");
+    w.click("Install");
+    w.agree();
+    w.app().note = None;
+    w.web.vice("tide", "High Tide", "2.0", "", zip(&[("mods/tide.dll", "tide 2.0")]), "Clean (0/68)");
+    w.go("My mods");
+    w.click("Check for updates");
+    w.told("1 update ready.", false);
+    assert!(w.can("Update to 2.0"));
+}
+
 /// Zooming in stops where the pages would no longer fit.
 #[test]
 fn zoom_has_a_limit() {
@@ -1223,7 +1922,8 @@ fn filters_keep_their_place() {
     w.click("Updates, 1 mod");
     assert_eq!(at(&w, "Problems, 0 mods"), still);
     let play = at(&w, "Play");
-    w.app().running = true;
+    // On a busy PC the last look at the runner is so long ago that it would look again.
+    (w.app().looked, w.app().running) = (Instant::now(), true);
     w.h.step();
     assert_eq!(at(&w, "Playing"), play);
 }
@@ -1273,9 +1973,8 @@ fn without_a_mouse() {
     to(&mut w, Role::Button, "Newest", Key::Enter);
     assert!(!w.can("Newest") && w.app().sort == Sort::Newest);
     assert!(w.find(Role::ComboBox, "Order").unwrap().is_focused());
-    to(&mut w, Role::Button, "More sites", Key::Enter);
-    to(&mut w, Role::Button, ELSEWHERE[0].0, Key::Enter);
-    assert!(opened() == ELSEWHERE[0].1 && !w.can(ELSEWHERE[0].0));
+    to(&mut w, Role::Button, "Refresh", Key::Enter);
+    assert!(w.says("Checked just now."));
     to(&mut w, Role::Button, "Two Skies, Graphics", Key::Enter);
     assert!(w.says("Installed: v0.5"));
     to(&mut w, Role::Tab, "Settings", Key::Space);

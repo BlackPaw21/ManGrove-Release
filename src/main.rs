@@ -79,12 +79,19 @@ fn main() {
         core.st.choose(runner::find(&runner::kinds(&net::Net::new(home.join("cache"))).unwrap_or_default(), &p));
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")).unwrap_or_default();
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1240.0, 800.0]).with_min_inner_size(app::LEAST).with_title("Mangrove").with_icon(icon),
         centered: true,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
+    // Pictures are taken beside the screen and without the keyboard, so that they disturb nobody.
+    #[cfg(debug_assertions)]
+    if shot.is_some() {
+        options.centered = false;
+        options.viewport = options.viewport.with_active(false).with_taskbar(false).with_position([-9000.0, 0.0]);
+    }
     let start = move |cc: &eframe::CreationContext<'_>| {
         #[allow(unused_mut)]
         let mut a = app::App::new(&cc.egui_ctx, core);

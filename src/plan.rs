@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One of aVIary's install rules: files matching `from` go below `to`.
-#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Rule {
     pub from: String,
@@ -22,6 +22,8 @@ pub struct Plan {
     pub choices: Vec<String>,
 }
 
+/// The files that can hold a mod.
+pub const TYPES: [&str; 7] = ["zip", "7z", "rar", "dll", "asi", "luau", "lua"];
 const ROOTS: [&str; 4] = ["mods", "plugins", "scripts", "packages"];
 const PROGRAMS: [&str; 12] = ["exe", "msi", "bat", "cmd", "ps1", "vbs", "js", "jar", "com", "scr", "lnk", "reg"];
 const ASIDE: [&str; 13] = ["source", "src", "docs", "doc", "installer", "install", "sdk", "test", "tests", "screenshots", "licenses", "examples", "__macosx"];
@@ -150,7 +152,7 @@ pub fn same_file(a: &str, b: &str) -> bool {
 /// Which file of a release to take. Several left means the user has to say.
 pub fn pick<'a>(names: &[&'a str], last: &str, own: &[String]) -> Vec<&'a str> {
     let bad = ["linux", "macos", "source", "src", "symbols", "pdb", "debug", "steamdeck", "ps4", "ps5", "build-assets", "arm64", "aarch64"];
-    let fits = |n: &&&str| ["zip", "dll", "asi", "luau", "lua"].contains(&&*ext(n)) && !bad.iter().any(|b| n.to_lowercase().contains(b));
+    let fits = |n: &&&str| TYPES.contains(&&*ext(n)) && !bad.iter().any(|b| n.to_lowercase().contains(b));
     let all: Vec<&str> = names.iter().filter(fits).copied().collect();
     let only = |v: Vec<&'a str>| if v.len() == 1 { Some(v) } else { None };
     let with = |f: &dyn Fn(&str) -> bool| all.iter().filter(|n| f(n)).copied().collect::<Vec<_>>();

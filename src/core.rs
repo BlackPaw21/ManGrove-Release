@@ -4,7 +4,7 @@ use crate::runner::Runner;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Display,
     fs,
     io::{Read, Write},
@@ -53,6 +53,8 @@ pub struct Mod {
     /// Settings files that updates must leave alone once edited.
     pub keep: BTreeSet<String>,
     pub hold: bool,
+    /// Switched off when it was last whole. Where its files lie says so too, but those can get lost.
+    pub off: bool,
     /// Its own installer places the files. We switch it and report updates, nothing more.
     pub own_installer: bool,
     /// Keys that Mangrove changed in its settings, by the key its author chose.
@@ -89,6 +91,8 @@ pub struct State {
     pub leave_conflicts: bool,
     /// Which mod won, by the pair that got in each other's way.
     pub settled: BTreeMap<String, String>,
+    /// The sites that Browse leaves out, by name.
+    pub off: Vec<String>,
 }
 
 impl State {
@@ -97,7 +101,7 @@ impl State {
         self.choose(new.runner.clone());
         (self.launcher, self.ask_before_updates) = (new.launcher.clone(), new.ask_before_updates);
         (self.scan, self.day, self.list) = (new.scan, new.day, new.list);
-        self.leave_conflicts = new.leave_conflicts;
+        (self.leave_conflicts, self.off) = (new.leave_conflicts, new.off.clone());
     }
 
     /// Every runner with its mods, the chosen one first.
@@ -160,9 +164,14 @@ pub struct SaveCopy {
     pub dir: PathBuf,
 }
 
+/// Size and time of the last change.
+type Stamp = (u64, SystemTime);
+
 pub struct Core {
     pub home: PathBuf,
     pub st: State,
+    /// What was staged since the start, or failed to be.
+    tried: HashSet<(PathBuf, Stamp)>,
     /// Held open so that no second Mangrove works on the same records.
     _only: fs::File,
 }
@@ -229,10 +238,18 @@ fn half(dst: &Path) -> PathBuf {
 }
 
 fn put(src: &Path, dst: &Path) -> Res<()> {
+    place(src, dst, false)
+}
+
+/// With `link` both names share one file, which takes no space and only works on one drive. Otherwise it is copied.
+/// Deleting or replacing one leaves the other. Only writing into it changes both, so `restore` looks at the checksum.
+fn place(src: &Path, dst: &Path, link: bool) -> Res<()> {
     let tmp = half(dst);
     fs::create_dir_all(dst.parent().unwrap()).why(dst.display())?;
     unlock(dst);
-    let copied = fs::copy(src, &tmp).map(|_| unlock(&tmp));
+    let _ = fs::remove_file(&tmp);
+    let linked = link && fs::hard_link(src, &tmp).is_ok();
+    let copied = if linked { Ok(()) } else { fs::copy(src, &tmp).map(drop) }.map(|_| unlock(&tmp));
     copied.and_then(|_| rename(&tmp, dst)).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Could not write {}: {e}", dst.display())
@@ -385,6 +402,12 @@ fn settings(m: &Mod, rel: &str) -> bool {
     ["ini", "cfg", "toml", "json", "xml", "yaml", "yml", "txt"].contains(&&*ext(rel)) || m.keep.iter().any(|k| same(k, rel))
 }
 
+/// Whether the staged file follows the one in the runner's folder. That is so for settings, and for all of a mod that
+/// no page offers as it is here. Any other file is staged as its author shipped it.
+fn follows(m: &Mod, rel: &str) -> bool {
+    m.repo.is_empty() || m.tag.is_empty() || settings(m, rel)
+}
+
 /// What a release calls itself before its number: "frozenrivals" for frozen-rivals-v1.0, nothing for v1.0 or beta-2.
 pub fn line(tag: &str) -> String {
     let stage = ["v", "ver", "version", "release", "rel", "build", "alpha", "beta", "rc", "pre", "preview", "prerelease", "test", "hotfix", "update"];
@@ -439,7 +462,7 @@ impl Core {
             false => State::default(),
         };
         let _ = fs::remove_dir_all(home.join("tmp"));
-        let mut c = Core { home, st, _only: only };
+        let mut c = Core { home, st, tried: HashSet::new(), _only: only };
         c.recover().map_err(|e| format!("A change was interrupted, and its files are in use. Close the game, then open Mangrove again. {e}"))?;
         Ok(c)
     }
@@ -481,6 +504,149 @@ impl Core {
         write_json(&self.home.join("state.json"), &self.st)
     }
 
+    /// The staging folder of one version of a mod: the files as they belong into the runner's folders.
+    pub fn staged(&self, run: &Runner, id: &str, m: &Mod) -> PathBuf {
+        let safe = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>();
+        let named = |s: String, key: String| format!("{}-{}", safe(&s), &hex(&Sha256::digest(key.as_bytes()))[..8]);
+        // By its program, because the registry can give it another name.
+        let run = named(run.exe.file_stem().unwrap_or_default().to_string_lossy().into(), run.exe.to_string_lossy().to_lowercase());
+        self.home.join("staging").join(run).join(named(format!("{id} {}", m.tag).trim().into(), format!("{id}|{}", m.tag)))
+    }
+
+    /// Where the files that a mod made or brought by hand are staged. Unlike the mod itself, they stay through updates.
+    fn staged_extras(&self, run: &Runner, id: &str) -> PathBuf {
+        self.staged(run, id, &Mod { tag: "own files".into(), ..Default::default() })
+    }
+
+    /// Files that no mod lists, with the mod they belong to: the one whose program they are named after. That finds its
+    /// settings, its sounds and what VISE keeps for a script in `.data`. Logs are nobody's.
+    pub fn extras(&self) -> Vec<(String, String)> {
+        let run = &self.st.runner;
+        let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        let (mut listed, mut names, mut out) = (HashSet::new(), vec![], vec![]);
+        for (id, m) in &self.st.mods {
+            for f in m.files.keys() {
+                listed.insert(f.to_lowercase());
+                if let Some((dir, file)) = f.split_once('/').filter(|_| loads(f)) {
+                    names.push((dir.to_lowercase(), plain(file.rsplit_once('.').map_or(file, |x| x.0)), id));
+                }
+            }
+        }
+        for dir in LOADED.into_iter().filter(|d| run.takes(&format!("{d}/"))) {
+            for sub in [dir.to_string(), format!("{dir}/.data")] {
+                for e in fs::read_dir(run.at(&sub)).into_iter().flatten().flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let bare = plain(&name);
+                    // A short name would fit too much by chance, and of two that fit the longer one is meant.
+                    let ours = |n: &&(String, String, &String)| n.0 == dir && n.1.len() > 3 && bare.starts_with(&n.1);
+                    let Some((_, _, id)) = names.iter().filter(ours).max_by_key(|n| n.1.len()) else { continue };
+                    let top = format!("{sub}/{name}");
+                    let files = if e.path().is_dir() { walk(&e.path()).into_iter().map(|f| format!("{top}/{f}")).collect() } else { vec![top] };
+                    let wanted = |f: &String| clean(f) && !loads(f) && !listed.contains(&f.to_lowercase()) && !base(f).to_lowercase().contains(".log") && !f.ends_with(".mangrove-new");
+                    out.extend(files.into_iter().filter(wanted).map(|f| (id.to_string(), f)));
+                }
+            }
+        }
+        out
+    }
+
+    /// The staged ones among them that are gone. A mod can delete such a file itself, so only one that lost its own
+    /// files gets them back.
+    pub fn lost_extras(&self, id: &str) -> Vec<(PathBuf, String)> {
+        if self.missing(id).is_empty() {
+            return vec![];
+        }
+        let dir = self.staged_extras(&self.st.runner, id);
+        let gone = |f: &String| !self.st.runner.at(f).exists() && allowed(&self.st.runner, f).is_ok() && self.owner(f, "").is_none();
+        walk(&dir).into_iter().filter(gone).map(|f| (dir.join(&f), f)).collect()
+    }
+
+    /// Brings the staging folder up to date with every mod that is whole: ones from before there was one, files that
+    /// VISE's installer placed, changed settings. A mod that lost files keeps what is staged.
+    /// A copy that fails stops nothing. The next start tries again.
+    pub fn stage(&mut self, say: &dyn Fn(String)) -> Res<()> {
+        let run = self.st.runner.clone();
+        // Size and time of a file. Each folder is read once, because asking for thousands of files one by one takes seconds.
+        let mut seen: HashMap<PathBuf, HashMap<String, Stamp>> = HashMap::new();
+        let mut stamp = |p: &Path| -> Option<Stamp> {
+            let (dir, name) = (p.parent()?, p.file_name()?.to_string_lossy().to_lowercase());
+            let read = || {
+                let one = |e: fs::DirEntry| {
+                    let m = e.metadata().ok().filter(|m| !m.is_symlink()).or_else(|| fs::metadata(e.path()).ok()).filter(|m| m.is_file())?;
+                    Some((e.file_name().to_string_lossy().to_lowercase(), (m.len(), m.modified().ok()?)))
+                };
+                fs::read_dir(dir).into_iter().flatten().flatten().filter_map(one).collect()
+            };
+            if !seen.contains_key(dir) {
+                seen.insert(dir.into(), read());
+            }
+            seen[dir].get(&name).copied()
+        };
+        let mut switched = false;
+        for (id, m) in self.st.mods.clone() {
+            // Gigabytes of generated patches stay with the installer that makes them.
+            if m.own_installer {
+                continue;
+            }
+            let mut find = |f: &String| [Some(f.clone()), twin(f)].into_iter().flatten().map(|r| run.at(&r)).find_map(|p| Some((stamp(&p)?, p)));
+            let Some(all) = m.files.iter().map(|(f, sha)| Some((f, sha, find(f)?))).collect::<Option<Vec<_>>>() else { continue };
+            let (dir, mut told) = (self.staged(&run, &id, &m), false);
+            for (f, sha, (now, live)) in all {
+                let kept = dir.join(f);
+                // A copy has the time of its original.
+                let done = stamp(&kept).is_some_and(|k| k == now || !follows(&m, f));
+                // Once is enough: a virus scanner that refuses a file would complain each time.
+                if done || !self.tried.insert((kept.clone(), now)) || !follows(&m, f) && hash(&live).ok().as_ref() != Some(sha) {
+                    continue;
+                }
+                if !std::mem::replace(&mut told, true) {
+                    say(format!("Staging {}", m.name));
+                }
+                let _ = place(&live, &kept, !follows(&m, f));
+            }
+            let off = self.is_on(&id) == Some(false);
+            switched |= off != m.off;
+            self.st.mods.get_mut(&id).unwrap().off = off;
+        }
+        for (id, f) in self.extras() {
+            let (live, kept) = (run.at(&f), self.staged_extras(&run, &id).join(&f));
+            if let Some(now) = stamp(&live)
+                && stamp(&kept) != Some(now)
+                && self.tried.insert((kept.clone(), now))
+            {
+                let _ = place(&live, &kept, false);
+            }
+        }
+        let both = |r: &Runner, id: &String, m: &Mod| [self.staged(r, id, m), self.staged_extras(r, id)];
+        let used: BTreeSet<PathBuf> = self.st.runners().flat_map(|(r, mods)| mods.iter().flat_map(|(id, m)| both(r, id, m)).collect::<Vec<_>>()).collect();
+        let below = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+        for run in below(&self.home.join("staging")) {
+            for old in below(&run).iter().filter(|d| !used.contains(*d)) {
+                let _ = fs::remove_dir_all(old);
+            }
+            // Fails on purpose while something is in it.
+            let _ = fs::remove_dir(run);
+        }
+        if switched { self.save() } else { Ok(()) }
+    }
+
+    /// Puts a mod's missing files back from the staging folder. False when they are not all there, or not as shipped.
+    pub fn restore(&mut self, id: &str) -> Res<bool> {
+        self.ready()?;
+        let (run, off, lost) = (self.st.runner.clone(), self.is_off(id), self.missing(id));
+        let m = self.st.mods.get(id).ok_or("That mod is not installed.")?.clone();
+        let dir = self.staged(&run, id, &m);
+        let good = |f: &String| if follows(&m, f) { dir.join(f).is_file() } else { hash(&dir.join(f)).is_ok_and(|h| h == m.files[f]) };
+        if !lost.iter().all(good) {
+            return Ok(false);
+        }
+        let extras = self.lost_extras(id).into_iter().map(|(kept, f)| (kept, f, false));
+        let puts: Vec<_> = lost.into_iter().map(|f| (dir.join(&f), if off && loads(&f) { off_path(&f) } else { f.clone() }, !follows(&m, &f))).chain(extras).collect();
+        let undo = self.begin(id, format!("Restored {} {}", m.name, m.tag).trim().into(), puts.iter().map(|p| p.1.clone()).collect())?;
+        let r = puts.iter().try_for_each(|(kept, rel, link)| place(kept, &run.at(rel), *link));
+        self.finish(&undo, r).map(|_| true)
+    }
+
     pub fn running(&self) -> bool {
         self.st.runner.running()
     }
@@ -500,9 +666,9 @@ impl Core {
         on(&self.st.runner, self.st.mods.get(id)?)
     }
 
-    /// Switched off by somebody. A mod whose files are gone is not off, it is broken.
+    /// Switched off by somebody. A mod whose files are gone is not off, it is broken, unless it was off before.
     fn is_off(&self, id: &str) -> bool {
-        self.is_on(id) == Some(false) && self.st.mods[id].files.keys().any(|f| loads(f) && self.place(f).is_some())
+        self.is_on(id) == Some(false) && (self.st.mods[id].off || self.st.mods[id].files.keys().any(|f| loads(f) && self.place(f).is_some()))
     }
 
     pub fn missing(&self, id: &str) -> Vec<String> {
@@ -748,7 +914,8 @@ impl Core {
         Ok(())
     }
 
-    /// Installs or updates. `puts` are unpacked files and where they go. Returns things worth telling.
+    /// Installs or updates. `puts` are unpacked files and where they go. They are staged first, and the runner's
+    /// folders get them from there. Returns things worth telling.
     pub fn install(&mut self, id: &str, mut new: Mod, puts: &[(PathBuf, String)]) -> Res<Vec<String>> {
         self.ready()?;
         if puts.is_empty() {
@@ -758,7 +925,9 @@ impl Core {
         let old = self.st.mods.get(id).cloned().unwrap_or_default();
         let off = self.is_off(id);
         let shipped = |rel: &str| old.files.iter().find(|(f, _)| same(f, rel)).map(|x| x.1);
-        let (mut notes, mut writes, mut seen, mut stale) = (vec![], vec![], BTreeSet::new(), vec![]);
+        let (mut notes, mut writes, mut seen, mut stale, mut back) = (vec![], vec![], BTreeSet::new(), vec![], vec![]);
+        // Whoever deletes only the settings wants new ones. A mod that lost its program lost them with it.
+        let wiped = self.missing(id).iter().any(|f| loads(f));
         for (src, rel) in puts {
             allowed(&self.st.runner, rel)?;
             if !seen.insert(rel.to_lowercase()) {
@@ -792,11 +961,21 @@ impl Core {
                     notes.push(format!("Replaced {}, which had been changed. Undo brings it back", base(rel)));
                 }
             }
+            let kept = self.staged(&root, id, &old).join(rel);
+            if wiped && there.is_none() && settings(&new, rel) && shipped(rel).is_some_and(|s| hash(&kept).is_ok_and(|k| k != *s && k != sha)) {
+                notes.push(format!("Kept your settings in {}", base(rel)));
+                new.files.insert(rel.clone(), sha);
+                back.push((kept, rel.clone()));
+                continue;
+            }
             new.files.insert(rel.clone(), sha);
-            writes.push((src, there.unwrap_or_else(|| if off && loads(rel) { off_path(rel) } else { rel.clone() })));
+            writes.push((src, rel, there.unwrap_or_else(|| if off && loads(rel) { off_path(rel) } else { rel.clone() })));
         }
         let gone: Vec<String> = old.files.keys().filter(|f| !seen.contains(&f.to_lowercase()) && !settings(&old, f)).filter_map(|f| self.place(f)).chain(stale).collect();
-        let touch = writes.iter().map(|w| w.1.clone()).chain(gone.iter().cloned()).collect();
+        let mut extras = self.lost_extras(id);
+        extras.retain(|(_, f)| !seen.contains(&f.to_lowercase()));
+        extras.extend(back);
+        let touch = writes.iter().map(|w| w.2.clone()).chain(gone.iter().cloned()).chain(extras.iter().map(|x| x.1.clone())).collect();
         let what = label(&old, &new);
         new.at = now();
         new.hold = old.hold;
@@ -804,7 +983,12 @@ impl Core {
             new.keys = old.keys;
         }
         let dir = self.begin(id, what, touch)?;
-        let r = writes.iter().try_for_each(|(src, rel)| put(src, &root.at(rel))).and_then(|_| gone.iter().try_for_each(|f| remove(&root.at(f))));
+        let staged = self.staged(&root, id, &new);
+        let deploy = |(src, rel, at): &(&PathBuf, &String, String)| {
+            let kept = staged.join(rel);
+            put(src, &kept).and_then(|_| place(&kept, &root.at(at), !follows(&new, rel)))
+        };
+        let r = writes.iter().try_for_each(deploy).and_then(|_| extras.iter().try_for_each(|(kept, f)| put(kept, &root.at(f)))).and_then(|_| gone.iter().try_for_each(|f| remove(&root.at(f))));
         self.st.mods.insert(id.into(), new);
         self.finish(&dir, r)?;
         Ok(notes)

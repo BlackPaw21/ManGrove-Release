@@ -1,6 +1,9 @@
 //! Downloads: what the newest release is, fetching it, and checking it before anything opens it.
 
-use crate::core::{Res, Why, clean, ext, hash, hex, now, read_json, walk, write_json};
+use crate::{
+    core::{Res, Why, clean, ext, hash, hex, now, read_json, walk, write_json},
+    plan::TYPES,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,7 +11,7 @@ use std::{
     io::{Read, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -18,6 +21,13 @@ use std::{
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 pub const NO_WINDOW: u32 = 0x0800_0000;
+/// How old the answer of a mod site may be before the site is asked again, in seconds. Nobody is asked more often.
+#[cfg(not(test))]
+pub const FRESH: u64 = 60;
+#[cfg(test)]
+pub const FRESH: u64 = 0;
+/// How long a whole answer may take, in seconds. The mods' own files take as long as they need.
+const WHOLE: u64 = 60;
 const MOST: u64 = 2 << 30;
 const MOST_UNPACKED: u64 = 6 << 30;
 
@@ -32,7 +42,7 @@ pub struct Net {
     fake: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
     pub name: String,
     pub url: String,
@@ -43,6 +53,8 @@ pub struct Asset {
 pub struct Release {
     pub tag: String,
     pub assets: Vec<Asset>,
+    /// What the author wrote about it.
+    pub notes: String,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -58,13 +70,11 @@ fn my_turn() -> MutexGuard<'static, ()> {
     SAVED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The sites whose releases can be read, by the name that mods carry.
+pub const FORGES: [(&str, &str); 4] = [("github", "github.com"), ("gtahub", "git.gtahub.st"), ("codeberg", "codeberg.org"), ("codefloe", "codefloe.com")];
+
 pub fn host(forge: &str) -> Res<&'static str> {
-    match forge {
-        "github" => Ok("github.com"),
-        "codeberg" => Ok("codeberg.org"),
-        "codefloe" => Ok("codefloe.com"),
-        _ => Err("This mod has no download page Mangrove can read.".into()),
-    }
+    FORGES.iter().find(|f| f.0 == forge).map(|f| f.1).ok_or("This mod has no download page Mangrove can read.".into())
 }
 
 /// `owner/name`, and nothing that could turn into another address.
@@ -122,17 +132,42 @@ impl Net {
         self.saved_or_fresh(url, ttl, true)
     }
 
+    /// Like `get`, for a site that can take minutes for one answer: after `secs` the saved one has to do.
+    pub fn quick(&self, url: &str, ttl: u64, secs: u64) -> Res<Vec<u8>> {
+        self.within(url, ttl, true, secs)
+    }
+
+    /// What the address answers now, or did a moment ago. Unlike `get`, it says so when there is no answer.
+    pub fn fresh(&self, url: &str) -> Res<Vec<u8>> {
+        self.saved_or_fresh(url, FRESH, false)
+    }
+
+    /// The saved answer, however old, without asking.
+    pub fn old(&self, url: &str) -> Option<Vec<u8>> {
+        let _turn = my_turn();
+        fs::read(self.file(url)).ok()
+    }
+
+    fn file(&self, url: &str) -> PathBuf {
+        self.cache.join(&hex(&Sha256::digest(url))[..24])
+    }
+
     /// `old_too`: an answer past its time is better than none. Not so for releases, where it hides an update.
     fn saved_or_fresh(&self, url: &str, ttl: u64, old_too: bool) -> Res<Vec<u8>> {
-        let file = self.cache.join(&hex(&Sha256::digest(url))[..24]);
+        self.within(url, ttl, old_too, WHOLE)
+    }
+
+    fn within(&self, url: &str, ttl: u64, old_too: bool, secs: u64) -> Res<Vec<u8>> {
+        let file = self.file(url);
         let (meta, old): (Meta, _) = {
             let _turn = my_turn();
             (read_json(&file.with_extension("json")).unwrap_or_default(), fs::read(&file).ok())
         };
-        if let Some(b) = old.as_ref().filter(|_| now().saturating_sub(meta.at) < ttl) {
+        // The other way round when the clock was wrong.
+        if let Some(b) = old.as_ref().filter(|_| now().abs_diff(meta.at) < ttl) {
             return Ok(b.clone());
         }
-        match self.ask(url, if old.is_some() { &meta.etag } else { "" }) {
+        match self.ask(url, if old.is_some() { &meta.etag } else { "" }, secs) {
             Ok((None, etag)) => {
                 let _turn = my_turn();
                 write_json(&file.with_extension("json"), &Meta { etag, at: now() })?;
@@ -148,8 +183,8 @@ impl Net {
         }
     }
 
-    fn ask(&self, url: &str, etag: &str) -> Res<(Option<Vec<u8>>, String)> {
-        let mut req = self.at(url);
+    fn ask(&self, url: &str, etag: &str, secs: u64) -> Res<(Option<Vec<u8>>, String)> {
+        let mut req = self.at(url).config().timeout_global(Some(Duration::from_secs(secs))).build();
         if !etag.is_empty() {
             req = req.header("If-None-Match", etag);
         }
@@ -173,9 +208,9 @@ impl Net {
 
     /// One small file, not kept.
     pub fn raw(&self, url: &str, most: u64) -> Res<Vec<u8>> {
-        let mut r = self.at(url).call().why(url)?;
+        let mut r = self.at(url).config().timeout_global(Some(Duration::from_secs(WHOLE))).build().call().why(url)?;
         if r.status() != 200 {
-            return Err(format!("{url} answered {}", r.status()));
+            return Err(format!("{url} answered {}", r.status().as_u16()));
         }
         r.body_mut().with_config().limit(most).read_to_vec().why(url)
     }
@@ -201,27 +236,45 @@ impl Net {
         Ok(to.split_once("/releases/tag/").map(|x| unescape(x.1)))
     }
 
+    /// The release with this very tag, and not a newer one.
+    pub fn tagged(&self, forge: &str, repo: &str, tag: &str) -> Res<Release> {
+        if !repo_ok(repo) || tag.is_empty() {
+            return Err(format!("{repo} has no release {tag}."));
+        }
+        let (host, name) = (host(forge)?, escape(tag));
+        let api = if forge == "github" { "api.github.com".to_string() } else { format!("{host}/api/v1") };
+        let r = self.saved_or_fresh(&format!("https://{api}/repos/{repo}/releases/tags/{name}"), 300, false).and_then(|b| newest_of(&b, host, repo));
+        if r.is_ok() || forge != "github" {
+            return r;
+        }
+        let page = self.saved_or_fresh(&format!("https://github.com/{repo}/releases/expanded_assets/{name}"), 300, false)?;
+        let assets = page_assets(&String::from_utf8_lossy(&page), repo);
+        if assets.is_empty() { r } else { Ok(Release { tag: tag.into(), assets, ..Default::default() }) }
+    }
+
     pub fn release(&self, forge: &str, repo: &str) -> Res<Release> {
         if !repo_ok(repo) {
             return Err(format!("{repo} is not a repository name."));
         }
         if forge != "github" {
-            let url = format!("https://{}/api/v1/repos/{repo}/releases?limit=5&draft=false&pre-release=false", host(forge)?);
-            return newest_of(&self.saved_or_fresh(&url, 300, false)?, host(forge)?, repo);
+            let host = host(forge)?;
+            let ask = |but: &str| newest_of(&self.saved_or_fresh(&format!("https://{host}/api/v1/repos/{repo}/releases?limit=5&draft=false{but}"), FRESH, false)?, host, repo);
+            // Some authors only have previews so far.
+            return ask("&pre-release=false").or_else(|e| if e.ends_with("has no release") { ask("") } else { Err(e) });
         }
         let api = format!("https://api.github.com/repos/{repo}/releases");
-        if let Ok(b) = self.saved_or_fresh(&format!("{api}/latest"), 300, false)
+        if let Ok(b) = self.saved_or_fresh(&format!("{api}/latest"), FRESH, false)
             && let Ok(r) = newest_of(&b, "github.com", repo)
         {
             return Ok(r);
         }
         // Out of anonymous API calls: the release page names the same files and checksums.
         if let Some(tag) = self.latest(repo)? {
-            let page = self.saved_or_fresh(&format!("https://github.com/{repo}/releases/expanded_assets/{}", escape(&tag)), 300, false)?;
-            return Ok(Release { assets: page_assets(&String::from_utf8_lossy(&page), repo), tag });
+            let page = self.saved_or_fresh(&format!("https://github.com/{repo}/releases/expanded_assets/{}", escape(&tag)), FRESH, false)?;
+            return Ok(Release { assets: page_assets(&String::from_utf8_lossy(&page), repo), tag, ..Default::default() });
         }
         // Only previews so far.
-        newest_of(&self.saved_or_fresh(&format!("{api}?per_page=5"), 300, false)?, "github.com", repo)
+        newest_of(&self.saved_or_fresh(&format!("{api}?per_page=5"), FRESH, false)?, "github.com", repo)
     }
 
     /// Fetches one file and returns its SHA-256. Whatever goes wrong, nothing of it stays behind.
@@ -269,7 +322,7 @@ fn escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-fn unescape(s: &str) -> String {
+pub fn unescape(s: &str) -> String {
     let (b, mut out, mut i) = (s.as_bytes(), vec![], 0);
     while i < b.len() {
         match s.get(i + 1..i + 3).filter(|_| b[i] == b'%').and_then(|h| u8::from_str_radix(h, 16).ok()) {
@@ -293,6 +346,7 @@ fn newest_of(json: &[u8], host: &str, repo: &str) -> Res<Release> {
         tag_name: String,
         draft: bool,
         assets: Vec<A>,
+        body: Option<String>,
     }
     #[derive(Deserialize)]
     struct A {
@@ -309,7 +363,7 @@ fn newest_of(json: &[u8], host: &str, repo: &str) -> Res<Release> {
     let start = format!("https://{host}/");
     let assets = r.assets.into_iter().filter(|a| a.browser_download_url.starts_with(&start));
     let assets = assets.map(|a| Asset { sha: a.digest.and_then(|d| Some(d.strip_prefix("sha256:")?.to_string())), name: a.name, url: a.browser_download_url });
-    Ok(Release { tag: r.tag_name, assets: assets.collect() })
+    Ok(Release { tag: r.tag_name, assets: assets.collect(), notes: r.body.unwrap_or_default() })
 }
 
 /// The file links of a GitHub release page, each followed by its checksum.
@@ -328,16 +382,31 @@ fn page_assets(html: &str, repo: &str) -> Vec<Asset> {
     out
 }
 
-/// Unpacks a zip, or copies a single file, into `dir`. Refuses anything that reaches outside it.
+/// Whether a file is an archive, going by its first letters, and then whether it is a zip.
+pub fn archive(file: &Path) -> Option<bool> {
+    let mut head = [0; 4];
+    fs::File::open(file).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    match &head {
+        b"PK\x03\x04" => Some(true),
+        b"Rar!" | b"7z\xBC\xAF" => Some(false),
+        _ => None,
+    }
+}
+
+/// Unpacks an archive, or copies a single file, into `dir`. Refuses anything that reaches outside it.
 pub fn unpack(file: &Path, dir: &Path) -> Res<Vec<String>> {
     fs::create_dir_all(dir).why(dir.display())?;
     let name = file.file_name().unwrap().to_string_lossy().into_owned();
-    if ext(&name) != "zip" {
-        if !["dll", "asi", "luau", "lua"].contains(&&*ext(&name)) {
-            return Err(format!("{name} is not something Mangrove can open. It takes .zip, .dll, .asi, .luau and .lua files."));
-        }
+    if !TYPES.contains(&&*ext(&name)) {
+        return Err(format!("{name} is not something Mangrove can open. It takes .zip, .7z, .rar, .dll, .asi, .luau and .lua files."));
+    }
+    if !["zip", "7z", "rar"].contains(&&*ext(&name)) {
         fs::copy(file, dir.join(&name)).why(&name)?;
         return Ok(vec![name]);
+    }
+    // Some archives carry the wrong ending, so their first letters decide.
+    if archive(file).is_some_and(|zip| !zip) {
+        return untar(file, dir, &name);
     }
     let mut z = zip::ZipArchive::new(fs::File::open(file).why(&name)?).why("This zip file is damaged")?;
     let mut total = 0;
@@ -361,6 +430,39 @@ pub fn unpack(file: &Path, dir: &Path) -> Res<Vec<String>> {
         }
     }
     Ok(walk(dir))
+}
+
+/// Windows' own tar opens .7z and .rar too. It never writes outside `dir`, and what holds links or too much is refused before.
+fn untar(file: &Path, dir: &Path, name: &str) -> Res<Vec<String>> {
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()).join(r"System32\tar.exe");
+    // It only understands the letters of this computer's language in a path, so it works beside a plainly named copy.
+    let here = dir.join("archive.mangrove");
+    fs::hard_link(file, &here).or_else(|_| fs::copy(file, &here).map(drop)).why(name)?;
+    let run = |what: &str| {
+        // Without a keyboard it cannot wait for a password.
+        let out = Command::new(&tar).args([what, "archive.mangrove"]).current_dir(dir).stdin(Stdio::null()).creation_flags(NO_WINDOW).output().ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let cannot = || format!("Windows could not open {name}. Unpack it yourself, then drop the mod's files on this window.");
+    let (odd, large) = (|| format!("{name} has an unsafe entry, so it was not opened."), || format!("{name} unpacks to more than 6 GB, so it was not opened."));
+    // One line a file: rights, links, owner, group, size, time and name. An owner with a space hides the size.
+    let all = String::from_utf8_lossy(&run("-tvf").ok_or_else(cannot)?).into_owned();
+    if all.lines().any(|l| !l.starts_with(['-', 'd'])) {
+        return Err(odd());
+    }
+    if all.lines().filter_map(|l| l.split_whitespace().nth(4)?.parse::<u64>().ok()).fold(0, u64::saturating_add) > MOST_UNPACKED {
+        return Err(large());
+    }
+    run("-xf").ok_or_else(cannot)?;
+    fs::remove_file(&here).why(name)?;
+    let files = walk(dir);
+    if !files.iter().all(|f| clean(f)) {
+        return Err(odd());
+    }
+    if files.iter().filter_map(|f| fs::metadata(dir.join(f)).ok()).map(|m| m.len()).sum::<u64>() > MOST_UNPACKED {
+        return Err(large());
+    }
+    Ok(files)
 }
 
 /// Microsoft Defender's verdict on a folder. Anything but a clear "clean" is an error.
@@ -392,7 +494,7 @@ fn verdict(code: Option<i32>, said: &str, untouched: bool) -> Res<()> {
 /// Checksum of a file the user brought, for the record.
 pub fn local(file: &Path, dir: &Path) -> Res<(PathBuf, String)> {
     if file.is_dir() {
-        return Err("That is a folder. Drop the mod's .zip, or its .asi, .dll or .luau file.".into());
+        return Err("That is a folder. Drop the mod's .zip, .7z or .rar, or its .asi, .dll or .luau file.".into());
     }
     let to = dir.join(file.file_name().ok_or("That is not a file.")?);
     fs::copy(file, &to).why(file.display())?;

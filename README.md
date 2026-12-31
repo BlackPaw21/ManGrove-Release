@@ -12,13 +12,17 @@ A small mod manager for GTA VI story mode on PC, for people who already have the
 
 ## What it does
 
-- **Browse more than 1,000 mods from five lists in one place:** aVIary, PortWatch, GitHub, GTA6-Mods.io and GTA6-Mods.fr. A mod that is on several sites shows up once.
+- **Browse about 2,000 mods from seven sites in one place:** aVIary, PortWatch, GitHub, GTA6-Mods.io, GTA6-Mods.fr, ViceMods and LibertyCity. A mod that is on several sites is shown once, as far as Mangrove can tell that it is the same one. You can switch single sites off in Settings.
+- **Shows new mods soon.** Every time you open Browse, Mangrove looks for new mods in the background, at most once a minute, and at GTA6-Mods.io once an hour, as that site asks. "Refresh" asks all of them at once. What is new on the list is marked "New".
 - **Finds your game setup by itself.** Mangrove needs to know the program that starts your game, and calls it the "runner". You can also pick it yourself. Mods known not to work on it are hidden, "Works on" shows only those that reviewers or players confirmed, and files go into the folders it reads.
 - **Handles several setups.** Each one keeps its own mods and undo history. Change between them in Settings.
 - **Takes your mods along to a new setup.** When it finds one, it checks every mod against it, shows the list with a reason for each, and asks. It copies only what you tick, with the settings you changed. Later you find this in Settings under "Copy mods".
-- **Installs with one click** and first shows which files it will add, and what you should check about the mod.
-- **Keeps mods up to date.** When Mangrove starts, it installs only updates that aVIary's reviewers checked. All others wait until you press "Check for updates". You can change that to asking first in Settings, or keep a single mod at its version.
+- **Installs with one click** and first shows which files it will add, and what you should check about the mod. When you update a single mod, you first see what is new, in the author's words.
+- **Picks up what your browser downloads.** Many mods can only be fetched in a browser, such as those on LibertyCity and some on GTA6-Mods.io. Press "Open its page" and download the mod there. Mangrove watches your Downloads folder for 30 minutes, finds the file and asks before it installs anything. If the page does not say what its file is called, Mangrove takes only one that is called like the mod, and the window names it, so that you can check it. Any other file you can drop on the window.
+- **Reads .zip, .7z and .rar files.** The last two need Windows 11, because Mangrove opens them with a tool that Windows brings along.
+- **Keeps mods up to date.** When Mangrove starts, it installs only updates that aVIary's reviewers checked. All others wait until you press "Check for updates". A mod stays with the page it came from. If only another page has a newer version, Mangrove names both and asks first. You can change that to asking first in Settings, or keep a single mod at its version.
 - **Has our own trainer, [Flamingo](https://github.com/BlackPaw21/Flamingo),** in its list, with how to use it. It works in story mode only and installs like every other mod.
+- **Fixes all mods with one click.** Mangrove keeps every mod in a staging folder of its own (`data\staging`) and installs from there. When an update of your setup deletes mods, press "Fix all" on My mods and they are back, with the settings they saved. On the same drive as your setup this takes almost no space, on another drive it takes as much as the mods do.
 - **Undoes any change.** Every file that an install, update or removal replaced can be put back.
 - **Copies your saves** before each install and update, and keeps the last ten copies.
 - **Takes your game saves to another setup,** so you go on there where you stopped. The saves it replaces are copied first, and the old setup keeps its own.
@@ -55,14 +59,15 @@ The program is not signed, so Windows may show a warning the first time. Every r
 
 ## What happens to a download
 
-Before anything is copied, you see which files a mod adds and what was checked:
+When you install a mod, or update a single one, you see which files it adds and what was checked before anything is copied:
 
 ![The window before an install](docs/page/install.png)
 
-1. Only HTTPS. The SHA-256 is compared whenever the author's release or aVIary publishes one.
+1. Only HTTPS. The SHA-256 is compared whenever the author's release, aVIary or the mod's page publishes one.
 2. aVIary signs its list of reviewed mods. Mangrove checks that signature and does not use a list that somebody else changed.
 3. Archives that try to write outside their folder are refused.
-4. **No virus scan, unless you switch it on.** With the switch in Settings, Microsoft Defender scans the archive and its contents, and without a clean result nothing is installed. The window that opens before an install says when a mod was not scanned.
+4. **No virus scan by Mangrove, unless you switch it on.** With the switch in Settings, Microsoft Defender scans the archive and its contents, and without a clean result nothing is installed. The window that opens before an install says when a mod was not scanned. It also has a link that looks the file up on VirusTotal in your browser, by its checksum, without uploading anything.
+5. Some files come from the server of the site that lists the mod. Then the window shows what that site says about its own virus scan. A file that the site did not scan is not fetched, its page opens instead.
 
 None of this proves that a mod is safe. Prefer mods marked "Reviewed", which aVIary's reviewers checked, and look at the stars and the page of every other one.
 
@@ -81,13 +86,13 @@ Mangrove follows [Rockstar's mod guidelines](https://www.rockstargames.com/commu
 - Mods that aVIary's reviewers turned down, for example because of malware, are not listed.
 - It costs nothing, and it shows no advertising.
 
-It goes by the names, texts and categories on the five sites, so a wrong label can slip through. Please [report it](../../issues).
+It goes by the names, texts and categories on the seven sites, so a wrong label can slip through. Please [report it](../../issues).
 
-- LibertyCity, ViceMods and GTAHub open in your browser, because their rules do not allow programs to read their lists.
+LibertyCity gives its files only to browsers, so Mangrove opens the mod's page there and does not try to get around that.
 
 ## Privacy
 
-No account and no telemetry. Mangrove contacts the five lists above, the pages that host the mods and their pictures, and its own release page on GitHub, and nothing else. The search for the program that starts your game reads only folder and file names on your drives and the first two bytes of the programs it finds. The result stays on this PC. Its settings, downloads and undo copies stay in the `data` folder beside the program.
+No account and no telemetry. Mangrove contacts the seven sites above, the pages that host the mods and their pictures, and its own release page on GitHub, and nothing else. A site that you switch off in Settings is no longer asked for its list. While Mangrove waits for a download from your browser, it looks at the names of the files in your Downloads folder, and reads those that are new there. The search for the program that starts your game reads only folder and file names on your drives and the first two bytes of the programs it finds. The result stays on this PC. Its settings, downloads and undo copies stay in the `data` folder beside the program.
 
 ## Known limits
 
@@ -106,6 +111,7 @@ No account and no telemetry. Mangrove contacts the five lists above, the pages t
     Mangrove.exe list
     Mangrove.exe check
     Mangrove.exe update
+    Mangrove.exe repair
     Mangrove.exe install OWNER/NAME | ID
     Mangrove.exe on ID
     Mangrove.exe off ID
@@ -128,7 +134,8 @@ The program is then `target\release\mangrove.exe`. Each release brings its code 
 
 ## Credits
 
-- The mod lists belong to [aVIary](https://aviary.at/mods/), [PortWatch](https://portwatch-vi.xyz/mods/), [GTA6-Mods.io](https://gta6-mods.io) and [GTA6-Mods.fr](https://gta6-mods.fr/en/). The mods belong to their authors, and downloads come from the authors' own releases.
+- The mod lists belong to [aVIary](https://aviary.at/mods/), [PortWatch](https://portwatch-vi.xyz/mods/), [GTA6-Mods.io](https://gta6-mods.io), [GTA6-Mods.fr](https://gta6-mods.fr/en/), [ViceMods](https://vicemods.net/mods) and [LibertyCity](https://libertycity.net/files/gta-6/mods/). The mods belong to their authors. Downloads come from the authors' own releases, or from the site that hosts the file.
+- Thanks to **celguar**, who shared [his own version of Mangrove](https://git.gtahub.st/celg/Mangrove-Manager) and helped us improve this one. LibertyCity, ViceMods, installing mods from GTA HUB and from ViceMods' own server, what a mod needs, and the "Mods folder" button came from there.
 - The list of sources was checked against [Palm](https://github.com/signup098ezxs/Palm), another mod manager.
 - Built with [egui](https://github.com/emilk/egui). The other packages are in `THIRD-PARTY.txt` in the download.
 

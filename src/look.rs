@@ -519,6 +519,11 @@ pub fn icon(p: &Painter, at: Pos2, which: usize, color: Color32) {
             p.add(Shape::line(a, s));
             p.add(Shape::convex_polygon(vec![tip + vec2(-3.5, -5.5), tip + vec2(-3.0, 4.5), tip + vec2(5.0, 0.5)], color, Stroke::NONE));
         }
+        // Folder
+        4 => {
+            let a = |x: f32, y: f32| at + vec2(x, y);
+            p.add(Shape::closed_line(vec![a(-9.0, -6.5), a(-2.5, -6.5), a(0.0, -3.5), a(9.0, -3.5), a(9.0, 7.0), a(-9.0, 7.0)], s));
+        }
         // Sliders
         _ => {
             for (y, x) in [(-6.5, 3.5), (0.0, -4.0), (6.5, 1.5)] {
@@ -537,7 +542,6 @@ pub enum Glyph {
     Warn,
     Refresh,
     Plus,
-    Out,
     Play,
     Cover,
     Rows,
@@ -566,11 +570,6 @@ pub fn glyph(p: &Painter, at: Pos2, g: Glyph, color: Color32) {
             p.add(Shape::convex_polygon(vec![tip + vec2(-3.2, -3.4), tip + vec2(3.8, -1.4), tip + vec2(-1.4, 3.6)], color, Stroke::NONE));
         }
         Glyph::Plus => [[a(-5.5, 0.0), a(5.5, 0.0)], [a(0.0, -5.5), a(0.0, 5.5)]].into_iter().for_each(|l| { p.line_segment(l, Stroke::new(2.0, color)); }),
-        Glyph::Out => {
-            path(vec![a(-0.5, -5.0), a(-5.5, -5.0), a(-5.5, 5.5), a(5.0, 5.5), a(5.0, 0.5)]);
-            path(vec![a(-1.0, 1.0), a(5.5, -5.5)]);
-            path(vec![a(2.0, -5.8), a(5.8, -5.8), a(5.8, -2.0)]);
-        }
         Glyph::Play => drop(p.add(Shape::convex_polygon(vec![a(-5.5, -7.5), a(7.5, 0.0), a(-5.5, 7.5)], color, Stroke::new(1.0, color)))),
         Glyph::Cover => {
             for q in [[a(-7.0, -6.0), a(0.5, -6.0), a(-1.5, 6.0), a(-7.0, 6.0)], [a(3.2, -6.0), a(7.0, -6.0), a(7.0, 6.0), a(1.2, 6.0)]] {
@@ -591,11 +590,13 @@ pub fn glyph(p: &Painter, at: Pos2, g: Glyph, color: Color32) {
 }
 
 /// A small label in a picture's corner.
-pub fn tag(p: &Painter, corner: Pos2, text: &str, fill: Color32) {
+/// Gives where the next one can begin.
+pub fn tag(p: &Painter, corner: Pos2, text: &str, fill: Color32) -> Pos2 {
     let g = p.layout_no_wrap(text.into(), bold(12.0), over(fill));
     let r = Rect::from_min_size(corner, g.size() + vec2(18.0, 6.0));
     p.rect_filled(r, 255, fill);
     p.galley(r.min + vec2(9.0, 3.0), g, over(fill));
+    r.right_top() + vec2(5.0, 0.0)
 }
 
 const ART: [(&str, &[u8]); 12] = [

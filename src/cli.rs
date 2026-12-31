@@ -8,12 +8,13 @@ use crate::{
     own,
     sources::{self, Item, Src},
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 
 const HELP: &str = "mangrove [--home FOLDER] [--runner PROGRAM] COMMAND
   list                       installed mods, and files nobody manages
   check                      ask for new versions
   update                     install every update that needs no decision
+  repair                     bring back every mod that lost files
   install OWNER/NAME | ID    install or update one mod from GitHub, or one that find lists
   on ID | off ID | remove ID
   undo                       take back the newest change
@@ -22,9 +23,11 @@ const HELP: &str = "mangrove [--home FOLDER] [--runner PROGRAM] COMMAND
   adopt OWNER/NAME VERSION NAME FILE...   manage files that are already there
   version";
 
-pub fn all_items(net: &Net, home: &std::path::Path) -> (Vec<Item>, Vec<String>) {
+/// Every site to the end. The first time takes a few minutes, because some name a mod's version only on its own page.
+pub fn all_items(net: &Net, home: &std::path::Path, off: &[String]) -> (Vec<Item>, Vec<String>) {
+    let blocked = &sources::blocked(net, true);
     let got: Vec<_> = std::thread::scope(|s| {
-        let t: Vec<_> = Src::ALL.into_iter().map(|src| s.spawn(move || (src, sources::read(src, net, home)))).collect();
+        let t: Vec<_> = Src::ALL.into_iter().filter(|src| src.on(off)).map(|src| s.spawn(move || (src, sources::read(src, net, home, blocked, true, &mut |_| ())))).collect();
         t.into_iter().filter_map(|t| t.join().ok()).collect()
     });
     let (mut lists, mut out) = (HashMap::new(), vec![]);
@@ -40,23 +43,18 @@ pub fn all_items(net: &Net, home: &std::path::Path) -> (Vec<Item>, Vec<String>) 
     (sources::merge(&lists), out)
 }
 
-/// The listed mod, or what we know about an installed one that no site lists.
+/// The listed mod under the id it was installed with, or what we know about an installed one that no site lists.
 pub fn item_of(list: &[Item], id: &str, m: &Mod) -> Item {
-    list.iter().find(|i| i.id == id).cloned().unwrap_or_else(|| Item {
-        id: id.into(),
-        name: m.name.clone(),
-        author: m.author.clone(),
-        forge: m.forge.clone(),
-        repo: m.repo.clone(),
-        page: m.page.clone(),
-        ..Default::default()
-    })
+    let it = list.iter().find(|i| i.is(id)).cloned().unwrap_or_else(|| Item { name: m.name.clone(), author: m.author.clone(), page: m.page.clone(), ..Default::default() });
+    // It keeps the id it was installed under, and the home it came from when the lists name none.
+    let (forge, repo) = if it.card.is_none() && !it.home() { (m.forge.clone(), m.repo.clone()) } else { (it.forge, it.repo) };
+    Item { id: id.into(), forge, repo, ..it }
 }
 
 /// The listed mod, or a bare entry for a repository no site lists.
 pub fn item_for(list: &[Item], repo: &str) -> Item {
     let id = if repo.contains(':') { repo.to_string() } else { format!("github:{}", repo.to_lowercase()) };
-    list.iter().find(|i| i.id == id).cloned().unwrap_or_else(|| Item {
+    list.iter().find(|i| i.is(&id)).cloned().unwrap_or_else(|| Item {
         id,
         name: repo.rsplit('/').next().unwrap_or(repo).into(),
         author: repo.split('/').next().unwrap_or_default().into(),
@@ -68,8 +66,17 @@ pub fn item_for(list: &[Item], repo: &str) -> Item {
 }
 
 pub fn run(home: PathBuf, program: Option<PathBuf>, args: &[String]) -> Res<()> {
-    let mut c = Core::open(home.clone())?;
+    let core = Mutex::new(Core::open(home.clone())?);
+    let done = command(home, &core, program, args);
+    // Whatever the command did, the staging folder has it too.
+    let staged = core.lock().unwrap().stage(&|s| println!("{s}"));
+    done.and(staged)
+}
+
+fn command(home: PathBuf, core: &Mutex<Core>, program: Option<PathBuf>, args: &[String]) -> Res<()> {
+    let mut c = core.lock().unwrap();
     let net = Net::new(home.join("cache"));
+    let off = c.st.off.clone();
     if program.is_some() || c.st.runner.exe.as_os_str().is_empty() {
         let kinds = runner::kinds(&net).unwrap_or_default();
         if let Some(r) = program.map(|p| runner::find(&kinds, &p)).or_else(|| runner::usual(&kinds)) {
@@ -83,8 +90,8 @@ pub fn run(home: PathBuf, program: Option<PathBuf>, args: &[String]) -> Res<()> 
         match flow::prepare(&net, &home, &c.st, list, &w, &|_| ())? {
             Step::Ask { options, .. } => Err(format!("{} offers several versions, choose one in the window: {}", w.item.name, options.join(", "))),
             Step::Ready(r) => {
-                let stars = list.iter().find(|i| i.id == r.id).map(|i| i.stars).filter(|n| *n > 0);
-                for l in r.notes.iter().chain(&r.warnings).chain([&flow::risk(c.st.scan, stars)]) {
+                let stars = list.iter().find(|i| i.is(&r.id)).map(|i| i.stars).filter(|n| *n > 0);
+                for l in r.notes.iter().chain((!r.origin.is_empty()).then_some(&r.origin)).chain(&r.warnings).chain([&flow::risk(r.scanned, stars)]) {
                     println!("  {l}");
                 }
                 for (_, rel) in &r.puts {
@@ -109,7 +116,7 @@ pub fn run(home: PathBuf, program: Option<PathBuf>, args: &[String]) -> Res<()> 
             c.strays().iter().for_each(|s| println!("unmanaged  {s}"));
         }
         ["check"] | ["update"] => {
-            let list = all_items(&net, &home).0;
+            let list = all_items(&net, &home, &off).0;
             let (tags, errors) = flow::check(&net, &c.st, &list);
             c.st.latest.extend(tags);
             c.save()?;
@@ -126,9 +133,16 @@ pub fn run(home: PathBuf, program: Option<PathBuf>, args: &[String]) -> Res<()> 
                 }
             }
         }
+        ["repair"] => {
+            let list = all_items(&net, &home, &off).0;
+            drop(c);
+            println!("{}", flow::repair(&net, &home, core, &list, &|s| if s.starts_with("Fixing") { println!("{s}") })?);
+        }
         ["install", repo] => {
-            let (list, _) = all_items(&net, &home);
-            println!("{}", install(&mut c, &list, item_for(&list, repo))?);
+            let (list, _) = all_items(&net, &home, &off);
+            let item = item_for(&list, repo);
+            let mine = c.st.mods.iter().find(|(id, _)| item.is(id)).map(|(id, m)| item_of(&list, id, m));
+            println!("{}", install(&mut c, &list, mine.unwrap_or(item))?);
         }
         ["on", id] => c.set_on(id, true)?,
         ["off", id] => c.set_on(id, false)?,
@@ -145,7 +159,7 @@ pub fn run(home: PathBuf, program: Option<PathBuf>, args: &[String]) -> Res<()> 
             println!("Undone: {}.{more}", u.what);
         }
         ["find", ref words @ ..] => {
-            let (list, said) = all_items(&net, &home);
+            let (list, said) = all_items(&net, &home, &off);
             said.iter().for_each(|s| println!("{s}"));
             println!("{} different mods", list.len());
             let w = words.join(" ").to_lowercase();
@@ -154,6 +168,9 @@ pub fn run(home: PathBuf, program: Option<PathBuf>, args: &[String]) -> Res<()> 
                 println!("{}  {} {}  [{}]  {}{}", i.id, i.name, i.tag, i.kind, from.join(", "), if i.card.is_some() { "  reviewed" } else { "" });
             }
         }
+        // For the tests that check the whole list: `tools\mangrove-tests\sites.py`.
+        #[cfg(debug_assertions)]
+        ["dump"] => println!("{}", serde_json::to_string(&all_items(&net, &home, &off).0).unwrap_or_default()),
         ["adopt", repo, tag, name, ref files @ ..] => {
             let id = if repo == "-" { format!("local:{}", name.to_lowercase()) } else { format!("github:{}", repo.to_lowercase()) };
             let real = repo != "-";
